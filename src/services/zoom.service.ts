@@ -1149,3 +1149,130 @@ export const parseZoomTranscript = (
     transcript: transcriptItems,
   };
 };
+export interface ZoomPastParticipant {
+  id?: string;
+  user_id?: string;
+  registrant_id?: string;
+  name?: string;
+  user_email?: string;
+  join_time?: string;
+  leave_time?: string;
+  duration?: number;
+}
+
+interface ZoomParticipantPage {
+  participants?: ZoomPastParticipant[];
+  next_page_token?: string;
+}
+
+export const getZoomPastParticipants = async (
+  meetingUuid: string
+): Promise<ZoomPastParticipant[]> => {
+  if (!meetingUuid.trim()) {
+    throw new ZoomApiError('Zoom meeting UUID is required', 400);
+  }
+
+  const participants: ZoomPastParticipant[] = [];
+  const seenTokens = new Set<string>();
+  let nextPageToken = '';
+
+  do {
+    const params = new URLSearchParams({ page_size: '300' });
+    if (nextPageToken) {
+      params.set('next_page_token', nextPageToken);
+    }
+
+    const url =
+      `https://api.zoom.us/v2/past_meetings/` +
+      `${encodeZoomMeetingIdentifier(meetingUuid)}/participants?${params}`;
+
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: await getAuthorizedZoomHeaders(),
+    });
+
+    if (!response.ok) {
+      throw new ZoomApiError(
+        await getZoomErrorMessage(
+          response,
+          'Unable to fetch Zoom participants.'
+        ),
+        response.status
+      );
+    }
+
+    const page = (await response.json()) as ZoomParticipantPage;
+    participants.push(...(page.participants ?? []));
+    nextPageToken = page.next_page_token ?? '';
+
+    if (nextPageToken && seenTokens.has(nextPageToken)) {
+      throw new ZoomApiError('Zoom repeated a pagination token', 502);
+    }
+    if (nextPageToken) seenTokens.add(nextPageToken);
+  } while (nextPageToken);
+
+  return participants;
+};
+
+export interface ZoomRegistrantResponse {
+  registrant_id: string;
+  join_url: string;
+}
+
+export const registerZoomMeetingStudent = async ({
+  meetingId,
+  email,
+  firstName,
+  lastName,
+}: {
+  meetingId: string;
+  email: string;
+  firstName: string;
+  lastName?: string;
+}): Promise<ZoomRegistrantResponse> => {
+  if (!meetingId.trim() || !email.trim() || !firstName.trim()) {
+    throw new ZoomApiError(
+      'Meeting ID, email, and first name are required',
+      400
+    );
+  }
+
+  const response = await fetch(
+    `https://api.zoom.us/v2/meetings/${encodeZoomMeetingIdentifier(meetingId)}/registrants`,
+    {
+      method: 'POST',
+      headers: await getAuthorizedZoomHeaders({
+        'Content-Type': 'application/json',
+      }),
+      body: JSON.stringify({
+        email: email.trim(),
+        first_name: firstName.trim(),
+        ...(lastName?.trim() ? { last_name: lastName.trim() } : {}),
+      }),
+    }
+  );
+
+  if (!response.ok) {
+    throw new ZoomApiError(
+      await getZoomErrorMessage(
+        response,
+        'Unable to register student for Zoom meeting.'
+      ),
+      response.status
+    );
+  }
+
+  const data = (await response.json()) as Partial<ZoomRegistrantResponse>;
+
+  if (!data.registrant_id || !data.join_url) {
+    throw new ZoomApiError(
+      'Zoom did not return a registrant ID and join URL',
+      502
+    );
+  }
+
+  return {
+    registrant_id: data.registrant_id,
+    join_url: data.join_url,
+  };
+};

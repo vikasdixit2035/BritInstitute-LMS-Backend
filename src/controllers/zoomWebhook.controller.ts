@@ -31,7 +31,8 @@ const createZoomSignature = (message: string): string => (
 );
 
 const verifyZoomWebhook = (req: Request): boolean => {
-  if (!config.zoom.webhookSecretToken) return true;
+  // if (!config.zoom.webhookSecretToken) return true;
+  if (!config.zoom.webhookSecretToken) return false;
 
   const timestamp = String(req.headers['x-zm-request-timestamp'] || '');
   const signature = String(req.headers['x-zm-signature'] || '');
