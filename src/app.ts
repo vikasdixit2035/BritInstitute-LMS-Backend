@@ -19,6 +19,7 @@ import foundationRoutes from './routes/foundation.routes';
 import studyMaterialRoutes from './routes/studyMaterial.routes';
 import projectRoutes from './routes/project.routes';
 import placementDriveRoutes from './routes/placementDriveRoutes';
+import chatbotRoutes from './routes/chatbot.routes';
 import { startAttendanceJob } from './jobs/attendance.job';
 import { startBookingEmailJob } from './jobs/bookingEmail.job';
 
@@ -67,6 +68,7 @@ app.use('/api/foundation', foundationRoutes);
 app.use('/api/study-materials', studyMaterialRoutes);
 app.use('/api/projects', projectRoutes);
 app.use('/api/placement-drive', placementDriveRoutes);
+app.use('/api/chatbot', chatbotRoutes);
 
 // ─── 404 ──────────────────────────────────────────────────────────────────────
 app.use((_req: Request, res: Response) => {

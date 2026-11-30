@@ -19,5 +19,9 @@ export const config = {
     clientId: process.env.ZOOM_CLIENT_ID || '',
     clientSecret: process.env.ZOOM_CLIENT_SECRET || '',
     webhookSecretToken: process.env.ZOOM_WEBHOOK_SECRET_TOKEN || '',
+
+    
   },
+  
+
 };
