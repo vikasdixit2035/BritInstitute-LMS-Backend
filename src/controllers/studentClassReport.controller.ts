@@ -1,3 +1,4 @@
+
 import { Request, Response } from 'express';
 import mongoose from 'mongoose';
 
@@ -6,16 +7,7 @@ import { LiveClass } from '../models/LiveClass.model';
 import { Attendance } from '../models/Attendance.model';
 import { RecordedLecture } from '../models/RecordedLecture.model';
 import { LectureProgress } from '../models/LectureProgress.model';
-
-const ukWeekdayFormatter = new Intl.DateTimeFormat('en-GB', {
-  timeZone: 'Europe/London',
-  weekday: 'short',
-});
-
-const isUkWeekend = (date: Date): boolean => {
-  const day = ukWeekdayFormatter.format(date);
-  return day === 'Sat' || day === 'Sun';
-};
+import { User } from '../models/User.model';
 
 export const getStudentClassReport = async (
   req: Request,
@@ -32,148 +24,212 @@ export const getStudentClassReport = async (
       return;
     }
 
-    // Use the student's current batch memberships to scope the report.
+    const student = await User.findOne({
+      _id: studentId,
+      role: 'student',
+    })
+      .select('_id name username')
+      .lean();
+
+    if (!student) {
+      res.status(404).json({
+        success: false,
+        message: 'Student not found',
+      });
+      return;
+    }
+
     const batches = await Batch.find({
       students: studentId,
     })
-      .select('_id')
+      .select('_id name')
       .lean();
 
-    const batchIds = batches.map((batch) => batch._id);
+    const batchIds = batches.map(batch => batch._id);
 
     const classes = await LiveClass.find({
       batch: { $in: batchIds },
     })
       .select(
-        '_id batch classNumber topic scheduledAt duration status ' +
-          'zoomAttendanceSyncStatus'
+        '_id batch classNumber topic scheduledAt duration status zoomAttendanceSyncStatus'
       )
       .sort({ scheduledAt: -1 })
       .lean();
 
-    const weekendClasses = classes.filter((cls) =>
-      isUkWeekend(new Date(cls.scheduledAt))
-    );
-
-    const classIds = weekendClasses.map((cls) => cls._id);
+    const classIds = classes.map(cls => cls._id);
 
     const [attendanceRecords, recordings] = await Promise.all([
       Attendance.find({
         student: studentId,
         liveClass: { $in: classIds },
-      })
-        .select('liveClass batch status attendanceSource markedAt')
-        .lean(),
+      }).lean(),
 
       RecordedLecture.find({
-        liveClass: { $in: classIds },
+        batch: { $in: batchIds },
       })
-        .select('_id liveClass batch title recordingStatus')
+        .select(
+          '_id liveClass batch title recordingStatus recordingStartedAt recordingCompletedAt'
+        )
         .lean(),
     ]);
 
-    const recordingIds = recordings.map((recording) => recording._id);
+    const recordingIds = recordings.map(item => item._id);
 
     const progressRecords = await LectureProgress.find({
       student: studentId,
       lecture: { $in: recordingIds },
-    })
-      .select(
-        'lecture batch watchDuration lastPosition isCompleted updatedAt'
-      )
-      .lean();
+    }).lean();
 
     const attendanceByClass = new Map(
-      attendanceRecords.map((item) => [
-        String(item.liveClass),
+      attendanceRecords.map(item => [
+        `${item.batch}:${item.liveClass}`,
         item,
       ])
     );
 
     const recordingByClass = new Map(
       recordings
-        .filter((item) => item.liveClass)
-        .map((item) => [
-          String(item.liveClass),
+        .filter(item => item.liveClass)
+        .map(item => [
+          `${item.batch}:${item.liveClass}`,
           item,
         ] as const)
     );
 
     const progressByLecture = new Map(
-      progressRecords.map((item) => [
-        String(item.lecture),
+      progressRecords.map(item => [
+        `${item.batch}:${item.lecture}`,
         item,
       ])
     );
 
-    const rows = weekendClasses.map((cls) => {
+    const batchNames = new Map(
+      batches.map(batch => [
+        String(batch._id),
+        batch.name,
+      ])
+    );
+
+    const rows = classes.map(cls => {
       const classId = String(cls._id);
       const batchId = String(cls.batch);
 
-      const attendanceCandidate = attendanceByClass.get(classId);
-      const attendance =
-        attendanceCandidate &&
-        String(attendanceCandidate.batch) === batchId
-          ? attendanceCandidate
-          : undefined;
+     const key = `${batchId}:${classId}` as const;
 
-      const recordingCandidate = recordingByClass.get(classId);
-      const recording =
-        recordingCandidate &&
-        String(recordingCandidate.batch) === batchId
-          ? recordingCandidate
-          : undefined;
+      const attendance = attendanceByClass.get(key);
+      const recording = recordingByClass.get(key);
 
-      const progressCandidate = recording
-        ? progressByLecture.get(String(recording._id))
+      const progress = recording
+        ? progressByLecture.get(
+            `${batchId}:${recording._id}`
+          )
         : undefined;
 
-      const progress =
-        progressCandidate &&
-        String(progressCandidate.batch) === batchId
-          ? progressCandidate
-          : undefined;
+      const isUpcoming =
+        cls.status === 'scheduled' &&
+        new Date(cls.scheduledAt).getTime() > Date.now();
 
-      const syncStatus =
-        cls.zoomAttendanceSyncStatus ?? 'unknown';
+      const isEnded = cls.status === 'ended';
 
-      const isPresent = attendance?.status === 'present';
+      let liveStatus:
+        | 'present'
+        | 'absent'
+        | 'pending'
+        | 'unresolved' = 'unresolved';
 
-      // Do not treat a cron-created absent record as a final
-      // absence while Zoom attendance is unresolved.
-      const reportStatus = isPresent
-        ? 'present'
-        : cls.status === 'ended' &&
-            syncStatus === 'completed' &&
-            attendance?.status === 'absent'
-          ? 'absent'
-          : 'unresolved';
+      // if (isUpcoming) {
+      //   liveStatus = 'pending';
+      // } else if (attendance?.isManualOverride) {
+      //   liveStatus = attendance.status;
+      // } else if (
+      //   attendance?.status === 'present' &&
+      //   attendance.attendanceSource === 'live'
+      // ) {
+      //   liveStatus = 'present';
+      // } else if (
+      //   isEnded &&
+      //   cls.zoomAttendanceSyncStatus === 'completed'
+      // ) {
+      //   liveStatus = 'absent';
+      // }
+      if (isUpcoming) {
+  liveStatus = 'pending';
+} else if (attendance?.isManualOverride) {
+  liveStatus = attendance.status;
+} else if (attendance?.attendanceSource === 'recorded') {
+  liveStatus = 'unresolved';
+} else if (attendance?.status === 'present') {
+  liveStatus = 'present';
+} else if (attendance?.status === 'absent') {
+  liveStatus = 'absent';
+} else {
+  liveStatus = 'unresolved';
+}
+
+      let recordedStatus:
+        | 'completed'
+        | 'in_progress'
+        | 'not_watched'
+        | 'not_available' = 'not_available';
+
+      if (recording?.recordingStatus === 'available') {
+        if (progress?.isCompleted) {
+          recordedStatus = 'completed';
+        } else if (
+          (progress?.watchDuration ?? 0) > 0 ||
+          (progress?.lastPosition ?? 0) > 0
+        ) {
+          recordedStatus = 'in_progress';
+        } else {
+          recordedStatus = 'not_watched';
+        }
+      }
+
+      const livePresent = liveStatus === 'present';
+
+      const recordedCompleted =
+        recordedStatus === 'completed';
+
+      const covered =
+        !isUpcoming && (livePresent || recordedCompleted);
 
       return {
         classId,
         batchId,
+        batchName: batchNames.get(batchId) || '',
         classNumber: cls.classNumber,
         topic: cls.topic,
         scheduledAt: cls.scheduledAt,
         scheduledDurationMinutes: cls.duration,
         classStatus: cls.status,
+        isUpcoming,
 
         attendance: {
-          status: reportStatus,
+          status: liveStatus,
           storedStatus: attendance?.status ?? null,
-          source: isPresent
-            ? attendance?.attendanceSource ?? 'legacy'
-            : null,
+          source: attendance?.attendanceSource ?? null,
           markedAt: attendance?.markedAt ?? null,
+          credit: livePresent ? 1 : 0,
 
-          // One class can contribute at most one credit.
-          credit: isPresent ? 1 : 0,
-          zoomSyncStatus: syncStatus,
+          isManualOverride:
+            attendance?.isManualOverride ?? false,
+
+          manualReason:
+            attendance?.manualReason ?? null,
+
+          manualMarkedAt:
+            attendance?.manualMarkedAt ?? null,
+
+          zoomSyncStatus:
+            cls.zoomAttendanceSyncStatus ?? 'unknown',
         },
 
         live: {
-          // The current schemas do not store participant duration.
+          status: liveStatus,
           verifiedDurationSeconds: null,
+
+          canEdit:
+            !isUpcoming && cls.status !== 'scheduled',
         },
 
         recording: recording
@@ -181,47 +237,178 @@ export const getStudentClassReport = async (
               lectureId: String(recording._id),
               title: recording.title,
               status: recording.recordingStatus,
+              viewingStatus: recordedStatus,
 
-              // These are stored progress values, not independently
-              // verified viewing telemetry.
-              reportedWatchSeconds: progress?.watchDuration ?? null,
-              lastPositionSeconds: progress?.lastPosition ?? null,
-              isCompleted: progress?.isCompleted ?? null,
-              progressUpdatedAt: progress?.updatedAt ?? null,
+              reportedWatchSeconds:
+                progress?.watchDuration ?? 0,
+
+              lastPositionSeconds:
+                progress?.lastPosition ?? 0,
+
+              isCompleted: recordedCompleted,
+
+              progressUpdatedAt:
+                progress?.updatedAt ?? null,
             }
           : null,
+
+        overallCoverage: covered
+          ? 'completed'
+          : isUpcoming
+            ? 'pending'
+            : 'incomplete',
       };
     });
 
+    const recordingDetails = recordings.map(recording => {
+      const progress = progressByLecture.get(
+        `${recording.batch}:${recording._id}`
+      );
+
+      const available =
+        recording.recordingStatus === 'available';
+
+      return {
+        lectureId: String(recording._id),
+        classId: recording.liveClass
+          ? String(recording.liveClass)
+          : null,
+        batchId: String(recording.batch),
+        title: recording.title,
+
+        status: !available
+          ? 'not_available'
+          : progress?.isCompleted
+            ? 'completed'
+            : (progress?.watchDuration ?? 0) > 0 ||
+                (progress?.lastPosition ?? 0) > 0
+              ? 'in_progress'
+              : 'not_watched',
+
+        watchDuration: progress?.watchDuration ?? 0,
+        lastPosition: progress?.lastPosition ?? 0,
+        lastProgressUpdate: progress?.updatedAt ?? null,
+      };
+    });
+
+    const conductedClasses = rows.filter(
+      row => row.classStatus === 'ended' && !row.isUpcoming
+    );
+
+    const liveAttended = conductedClasses.filter(
+      row => row.live.status === 'present'
+    ).length;
+
+    const liveAbsent = conductedClasses.filter(
+      row => row.live.status === 'absent'
+    ).length;
+
+    const recordedCompleted = recordingDetails.filter(
+      item => item.status === 'completed'
+    ).length;
+
+    const recordedInProgress = recordingDetails.filter(
+      item => item.status === 'in_progress'
+    ).length;
+
+    const recordedNotWatched = recordingDetails.filter(
+      item => item.status === 'not_watched'
+    ).length;
+
+    const coveredClasses = conductedClasses.filter(
+      row => row.overallCoverage === 'completed'
+    ).length;
+
+    const totalWatchSeconds = recordingDetails.reduce(
+      (sum, item) => sum + item.watchDuration,
+      0
+    );
+
+    const totalConducted = conductedClasses.length;
+
+    const percentage = (count: number) =>
+      totalConducted > 0
+        ? Number(((count / totalConducted) * 100).toFixed(2))
+        : 0;
+
     res.status(200).json({
       success: true,
+
       report: {
         studentId,
-        scope: 'current-batches-uk-weekends',
+        student,
+        batches,
+
+        scope: 'current-batches-all-classes',
+
         summary: {
           totalClasses: rows.length,
-          creditedClasses: rows.filter(
-            (row) => row.attendance.credit === 1
+
+          totalConductedClasses: totalConducted,
+
+          upcomingClasses: rows.filter(
+            row => row.isUpcoming
           ).length,
-          liveCredits: rows.filter(
-            (row) => row.attendance.source === 'live'
+
+          liveAttended,
+          liveAbsent,
+
+          liveAttendancePercentage:
+            percentage(liveAttended),
+
+          totalRecordedLectures:
+            recordingDetails.length,
+
+          availableRecordedLectures:
+            recordingDetails.filter(
+              item => item.status !== 'not_available'
+            ).length,
+
+          recordedCompleted,
+          recordedInProgress,
+          recordedNotWatched,
+
+          totalWatchSeconds,
+          coveredClasses,
+
+          overallCoveragePercentage:
+            percentage(coveredClasses),
+
+          manualAttendanceCount: rows.filter(
+            row => row.attendance.isManualOverride
           ).length,
-          recordedCredits: rows.filter(
-            (row) => row.attendance.source === 'recorded'
+
+          // Existing frontend compatibility fields.
+          creditedClasses: coveredClasses,
+          liveCredits: liveAttended,
+
+          recordedCredits: conductedClasses.filter(
+            row =>
+              row.live.status !== 'present' &&
+              row.recording?.isCompleted
           ).length,
+
           legacyCredits: rows.filter(
-            (row) => row.attendance.source === 'legacy'
+            row =>
+              row.attendance.storedStatus === 'present' &&
+              (
+                row.attendance.source === 'legacy' ||
+                row.attendance.source === null
+              )
           ).length,
-          absentClasses: rows.filter(
-            (row) => row.attendance.status === 'absent'
-          ).length,
+
+          absentClasses: liveAbsent,
+
           unresolvedClasses: rows.filter(
-            (row) => row.attendance.status === 'unresolved'
+            row => row.live.status === 'unresolved'
           ).length,
         },
+
         classes: rows,
+        recordings: recordingDetails,
       },
     });
+
   } catch (error) {
     console.error('Student class report error:', error);
 

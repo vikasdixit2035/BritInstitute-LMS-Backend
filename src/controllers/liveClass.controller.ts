@@ -149,13 +149,42 @@ export const getStudentLiveClasses = async (
         //       : null,
         // };
 
-        return {
+//         return {
+//   ...liveClass,
+//   attendance: att?.status ?? null,
+//   attendanceSource:
+//     att?.status === 'present'
+//       ? att.attendanceSource ?? 'legacy'
+//       : null,
+// };
+
+let liveAttendance:
+  | 'present'
+  | 'absent'
+  | 'unresolved'
+  | null = null;
+
+if (cls.status !== 'scheduled') {
+  if (att?.isManualOverride === true) {
+    liveAttendance = att.status;
+  } else if (
+    att?.status === 'present' &&
+    att.attendanceSource === 'live'
+  ) {
+    liveAttendance = 'present';
+  } else if (cls.status === 'ended') {
+    liveAttendance =
+      cls.zoomAttendanceSyncStatus === 'completed'
+        ? 'absent'
+        : 'unresolved';
+  }
+}
+
+return {
   ...liveClass,
-  attendance: att?.status ?? null,
-  attendanceSource:
-    att?.status === 'present'
-      ? att.attendanceSource ?? 'legacy'
-      : null,
+  attendance: liveAttendance,
+  attendanceSource: att?.attendanceSource ?? null,
+  isManualOverride: att?.isManualOverride ?? false,
 };
       })
     );

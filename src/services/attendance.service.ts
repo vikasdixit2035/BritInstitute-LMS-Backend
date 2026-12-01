@@ -37,15 +37,6 @@ const validateIds = (
   }
 };
 
-/**
- * INTERNAL SERVICE ONLY.
- *
- * Call this only after a trusted backend verifier has
- * established that the student qualified.
- *
- * Never expose source/qualification directly through
- * a student-controlled API.
- */
 export const creditVerifiedAttendance = async ({
   liveClassId,
   studentId,
@@ -79,64 +70,46 @@ export const creditVerifiedAttendance = async ({
     student: studentId,
   };
 
-  const now = new Date();
+  await ensureAbsentAttendance(
+    String(cls._id),
+    studentId,
+    String(cls.batch)
+  );
 
-  /*
-   * Ensure the unique class/student record exists.
-   * Concurrent webhook, recording and cron operations
-   * can all reach this point.
-   */
-  try {
-    await Attendance.updateOne(
-      key,
-      {
-        $setOnInsert: {
-          ...key,
-          batch: cls.batch,
-          status: 'absent',
-          markedAt: now,
-        },
-      },
-      { upsert: true, runValidators: true }
-    );
-  } catch (error) {
-    if (!isDuplicateKey(error)) throw error;
+  // Recorded lectures must not mark live attendance.
+  // Recorded progress remains in LectureProgress.
+  if (source === 'recorded') {
+    return Attendance.findOne(key).orFail();
   }
 
-  /*
-   * Atomic absent -> present transition.
-   *
-   * If another qualified source already made the record
-   * present, this update does nothing.
-   */
+  // Verified live attendance.
+  // Never overwrite a manual correction.
   await Attendance.updateOne(
     {
       ...key,
-      status: 'absent',
+
+      isManualOverride: { $ne: true },
+
+      $or: [
+        { status: 'absent' },
+        { attendanceSource: 'recorded' },
+        { attendanceSource: 'legacy' },
+        { attendanceSource: { $exists: false } },
+      ],
     },
     {
       $set: {
         status: 'present',
-        attendanceSource: source,
-        markedAt: now,
+        attendanceSource: 'live',
+        markedAt: new Date(),
       },
     },
     { runValidators: true }
   );
 
-  const attendance = await Attendance.findOne(key);
-
-  if (!attendance) {
-    throw new Error('Attendance record could not be loaded');
-  }
-
-  return attendance;
+  return Attendance.findOne(key).orFail();
 };
 
-/**
- * Creates an absent record only if none exists.
- * Never overwrites present attendance.
- */
 export const ensureAbsentAttendance = async (
   liveClassId: string,
   studentId: string,
@@ -163,7 +136,10 @@ export const ensureAbsentAttendance = async (
           markedAt: new Date(),
         },
       },
-      { upsert: true, runValidators: true }
+      {
+        upsert: true,
+        runValidators: true,
+      }
     );
   } catch (error) {
     if (!isDuplicateKey(error)) throw error;
