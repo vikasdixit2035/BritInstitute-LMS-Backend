@@ -229,6 +229,7 @@ Main route groups:
 - `/assignments` - assignments and submissions
 - `/sessions` - 1:1 mentor bookings
 - `/student-portal` - student dashboard summaries, AI study plan, certificates
+- `/study-materials` and `/projects` - batch resources and learner access records
 
 Most endpoints require a bearer token:
 
@@ -236,6 +237,15 @@ Most endpoints require a bearer token:
 curl http://localhost:5001/api/auth/me \
   -H "Authorization: Bearer YOUR_TOKEN"
 ```
+
+### Study Material and Project access
+
+- Learner responses from `GET /study-materials` and `GET /projects` include an `access` object on each item with `firstOpenedAt` and `firstDownloadedAt`. Each field is an ISO timestamp or `null` when there is no recorded event.
+- `POST /study-materials/:id/access` and `POST /projects/:id/access` record an opening for the authenticated learner. The resource must have a link and belong to an active batch the learner is enrolled in. The response includes the saved `access` object. Repeat openings preserve the first timestamp.
+- `GET /projects/:id/download` records the first full ZIP response served to the learner. External sites handle their own downloads.
+- Staff can use `GET /study-materials/:id/access` and `GET /projects/:id/access` to see the resource's current batch roster. The `learners` array contains each learner's ID, name, username and access timestamps.
+
+Run `npm run test:resource-access` to check these routes against a temporary MongoDB instance.
 
 ## 1:1 Booking Notes
 

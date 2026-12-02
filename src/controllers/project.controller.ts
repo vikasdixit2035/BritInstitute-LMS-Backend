@@ -5,6 +5,7 @@ import { AuthRequest } from '../middleware/auth.middleware';
 import { projectUploadDir } from '../middleware/projectUpload.middleware';
 import { Batch } from '../models/Batch.model';
 import { Project, ProjectResourceType } from '../models/Project.model';
+import { addLearnerAccess, recordResourceAccess } from '../services/resourceAccess.service';
 import { isValidProjectResourceUrl } from '../utils/projectResource';
 
 const cleanString = (value: unknown) => String(value || '').trim();
@@ -47,9 +48,15 @@ export const getProjects = async (req: AuthRequest, res: Response): Promise<void
     const projects = await Project.find(query)
       .populate({ path: 'batch', select: 'name course', populate: { path: 'course', select: 'title' } })
       .populate('uploadedBy', 'name username')
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
 
-    res.json({ success: true, projects });
+    if (req.user?.role === 'student') {
+      const trackedProjects = await addLearnerAccess('project', projects, req.user.id);
+      res.set('Cache-Control', 'private, no-store').json({ success: true, projects: trackedProjects });
+    } else {
+      res.json({ success: true, projects });
+    }
   } catch {
     res.status(500).json({ success: false, message: 'Server error' });
   }
@@ -177,19 +184,34 @@ export const downloadProject = async (req: AuthRequest, res: Response): Promise<
       return;
     }
 
-    if (req.user?.role === 'student') {
-      const hasAccess = await Batch.exists({ _id: project.batch, students: req.user.id, isActive: true });
+    const student = req.user?.role === 'student' ? req.user.id : null;
+    if (student) {
+      const hasAccess = await Batch.exists({ _id: project.batch, students: student, isActive: true });
       if (!hasAccess) {
         res.status(403).json({ success: false, message: 'You do not have access to this project' });
         return;
       }
+      res.set('Cache-Control', 'private, no-store');
     }
 
     const downloadPath = path.join(projectUploadDir, path.basename(project.fileName));
     await fs.access(downloadPath);
+    if (student && req.method === 'GET') {
+      res.once('finish', () => {
+        if (res.statusCode !== 200) return;
+        void recordResourceAccess('project', project._id, student, 'download').catch((err: unknown) => {
+          console.error('Unable to record project ZIP download', err);
+        });
+      });
+    }
     res.download(
       downloadPath,
       project.originalFileName || `${project.name}.zip`,
+      (error) => {
+        if (!error) return;
+        if (res.headersSent) res.destroy();
+        else if (!res.destroyed) res.status(500).json({ success: false, message: 'Unable to download project file' });
+      },
     );
   } catch {
     res.status(500).json({ success: false, message: 'Unable to download project file' });

@@ -2,6 +2,7 @@ import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth.middleware';
 import { StudyMaterial, StudyMaterialType } from '../models/StudyMaterial.model';
 import { Batch } from '../models/Batch.model';
+import { addLearnerAccess } from '../services/resourceAccess.service';
 
 const materialTypes: StudyMaterialType[] = ['drive', 'pdf', 'doc', 'slides', 'sheet', 'link', 'other'];
 
@@ -27,9 +28,15 @@ export const getStudyMaterials = async (req: AuthRequest, res: Response): Promis
     const materials = await StudyMaterial.find(query)
       .populate({ path: 'batch', select: 'name course', populate: { path: 'course', select: 'title' } })
       .populate('uploadedBy', 'name username')
-      .sort({ batch: 1, order: 1, createdAt: -1 });
+      .sort({ batch: 1, order: 1, createdAt: -1 })
+      .lean();
 
-    res.json({ success: true, materials });
+    if (req.user?.role === 'student') {
+      const trackedMaterials = await addLearnerAccess('study-material', materials, req.user.id);
+      res.set('Cache-Control', 'private, no-store').json({ success: true, materials: trackedMaterials });
+    } else {
+      res.json({ success: true, materials });
+    }
   } catch (err) {
     res.status(500).json({ success: false, message: 'Server error', error: err });
   }
