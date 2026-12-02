@@ -41,7 +41,7 @@ export const login = async (req: Request, res: Response): Promise<void> => {
       res.status(403).json({
         success: false,
         code: 'ACCOUNT_DEACTIVATED',
-        message: 'Your account has been deactivated. Please contact the Super Admin.',
+        message: 'Your account has been deactivated.',
       });
       return;
     }
