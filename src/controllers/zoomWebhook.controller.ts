@@ -4,7 +4,11 @@ import { config } from '../config/env';
 import { LiveClass } from '../models/LiveClass.model';
 import { syncZoomRecordingForLiveClass } from '../services/recordedLectureSync.service';
 import { ZoomRecordingsResponse } from '../services/zoom.service';
-
+import { Booking } from '../models/Booking.model';
+import {
+  createLifecycleEmail,
+  dispatchBookingEmails,
+} from '../services/bookingEmail.service';
 interface ZoomWebhookBody {
   event?: string;
   payload?: {
@@ -62,6 +66,66 @@ export const handleZoomWebhook = async (req: Request, res: Response): Promise<vo
       res.status(401).json({ success: false, message: 'Invalid Zoom webhook signature' });
       return;
     }
+
+
+
+if (body.event === 'meeting.ended') {
+  const meeting = body.payload?.object;
+
+  const meetingId = meeting?.id
+    ? String(meeting.id)
+    : '';
+
+  if (meetingId) {
+    const booking = await Booking.findOne({
+      zoomMeetingId: meetingId,
+      status: 'accepted',
+    });
+
+    if (booking) {
+      const updatedBooking =
+        await Booking.findOneAndUpdate(
+          {
+            _id: booking._id,
+            status: 'accepted',
+            zoomMeetingId: meetingId,
+          },
+          {
+            $set: {
+              status: 'completed',
+            },
+            $push: {
+              emailNotifications: {
+                $each: [
+                  createLifecycleEmail(
+                    'completion',
+                    booking.dateTime
+                  ),
+                  createLifecycleEmail(
+                    'feedback',
+                    booking.dateTime
+                  ),
+                ],
+              },
+            },
+          },
+          {
+            new: true,
+          }
+        );
+
+      if (updatedBooking) {
+        dispatchBookingEmails(
+          String(updatedBooking._id)
+        );
+
+        console.log(
+          `[Mentoring] Session completed: ${updatedBooking._id}`
+        );
+      }
+    }
+  }
+}
 
     if (body.event === 'recording.completed') {
       const recording = body.payload?.object;

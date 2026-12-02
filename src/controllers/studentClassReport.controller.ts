@@ -39,17 +39,98 @@ export const getStudentClassReport = async (
       return;
     }
 
-    const batches = await Batch.find({
-      students: studentId,
-    })
-      .select('_id name')
-      .lean();
+    // const batches = await Batch.find({
+    //   students: studentId,
+    // })
+    //   .select('_id name')
+    //   .lean();
 
-    const batchIds = batches.map(batch => batch._id);
+    // const batchIds = batches.map(batch => batch._id);
+
+    // Fetch current and historical batch information
+const [
+  currentBatches,
+  attendanceBatchIds,
+  progressBatchIds,
+  historicalClassIds,
+  historicalLectureIds,
+] = await Promise.all([
+  Batch.find({
+    students: studentId,
+  })
+    .select('_id name')
+    .lean(),
+
+  Attendance.distinct('batch', {
+    student: studentId,
+  }),
+
+  LectureProgress.distinct('batch', {
+    student: studentId,
+  }),
+
+  Attendance.distinct('liveClass', {
+    student: studentId,
+  }),
+
+  LectureProgress.distinct('lecture', {
+    student: studentId,
+  }),
+]);
+
+const currentBatchIds = currentBatches.map(
+  batch => batch._id
+);
+
+// Fetch historical recordings to identify linked classes
+const historicalRecordings = await RecordedLecture.find({
+  _id: { $in: historicalLectureIds },
+})
+  .select('_id batch liveClass')
+  .lean();
+
+// Combine all current and previous batch IDs
+const allBatchIds = [
+  ...new Set([
+    ...currentBatchIds.map(id => String(id)),
+    ...attendanceBatchIds.map(id => String(id)),
+    ...progressBatchIds.map(id => String(id)),
+    ...historicalRecordings.map(item => String(item.batch)),
+  ]),
+].filter(id => mongoose.isValidObjectId(id));
+
+const batches = await Batch.find({
+  _id: { $in: allBatchIds },
+})
+  .select('_id name')
+  .lean();
+
+const batchIds = batches.map(batch => batch._id);
+
+const eligibleHistoricalClassIds = [
+  ...new Set([
+    ...historicalClassIds.map(id => String(id)),
+    ...historicalRecordings
+      .filter(item => item.liveClass)
+      .map(item => String(item.liveClass)),
+  ]),
+];
+
+    // const classes = await LiveClass.find({
+    //   batch: { $in: batchIds },
+    // })
 
     const classes = await LiveClass.find({
+  $or: [
+    {
+      batch: { $in: currentBatchIds },
+    },
+    {
+      _id: { $in: eligibleHistoricalClassIds },
       batch: { $in: batchIds },
-    })
+    },
+  ],
+})
       .select(
         '_id batch classNumber topic scheduledAt duration status zoomAttendanceSyncStatus'
       )
@@ -64,9 +145,25 @@ export const getStudentClassReport = async (
         liveClass: { $in: classIds },
       }).lean(),
 
+      // RecordedLecture.find({
+      //   batch: { $in: batchIds },
+      // })
+
       RecordedLecture.find({
-        batch: { $in: batchIds },
-      })
+  $or: [
+    {
+      batch: { $in: currentBatchIds },
+    },
+    {
+      _id: { $in: historicalLectureIds },
+      batch: { $in: batchIds },
+    },
+    {
+      liveClass: { $in: classIds },
+      batch: { $in: batchIds },
+    },
+  ],
+})
         .select(
           '_id liveClass batch title recordingStatus recordingStartedAt recordingCompletedAt'
         )
@@ -339,7 +436,7 @@ export const getStudentClassReport = async (
         student,
         batches,
 
-        scope: 'current-batches-all-classes',
+       scope: 'current-and-historical-batches',
 
         summary: {
           totalClasses: rows.length,

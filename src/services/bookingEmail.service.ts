@@ -9,72 +9,255 @@ import { ResendEmailError, sendSessionEmail, SESSION_EMAIL_ADDRESS, SessionEmail
 const TWO_HOURS = 2 * 60 * 60 * 1000;
 const ACTIVE_STATUSES = ['pending', 'accepted'];
 
-export const createBookingEmails = (sessionAt: Date, now = new Date(), remindersOnly = false): BookingEmail[] =>
-  (remindersOnly ? ['reminder'] as const : ['confirmation', 'reminder'] as const).flatMap(kind =>
-    (['learner', 'office'] as const).map(audience => ({
-      _id: new Types.ObjectId(), kind, audience, sessionAt,
-      nextAttemptAt: kind === 'confirmation' ? now : new Date(Math.max(now.getTime(), sessionAt.getTime() - TWO_HOURS)),
-      state: 'pending' as const, attempts: 0, lockedUntil: new Date(0),
-    })));
 
-// Called before save, so the schedule and its reminders change together.
-export const resetBookingReminders = (booking: IBooking): void => {
-  // Existing bookings receive no retroactive confirmation emails.
-  const reminders = createBookingEmails(booking.dateTime, new Date(), true);
+export const createBookingEmails = (
+  sessionAt: Date,
+  now = new Date(),
+  remindersOnly = false
+): BookingEmail[] =>
+  (
+    remindersOnly
+      ? ['reminder'] as const
+      : ['confirmation', 'reminder'] as const
+  ).map(kind => ({
+    _id: new Types.ObjectId(),
+    kind,
+    audience: 'office' as const,
+    sessionAt,
+    nextAttemptAt:
+      kind === 'confirmation'
+        ? now
+        : new Date(
+            Math.max(
+              now.getTime(),
+              sessionAt.getTime() - TWO_HOURS
+            )
+          ),
+    state: 'pending' as const,
+    attempts: 0,
+    lockedUntil: new Date(0),
+  }));
+
+export const createLifecycleEmail = (
+  kind: 'approval' | 'completion' | 'feedback' | 'feedbackSubmitted',
+  sessionAt: Date
+): BookingEmail => ({
+  _id: new Types.ObjectId(),
+  kind,
+  audience: kind === 'completion' || kind === 'feedbackSubmitted'
+    ? 'office'
+    : 'learner',
+  sessionAt,
+  nextAttemptAt: new Date(),
+  state: 'pending',
+  attempts: 0,
+  lockedUntil: new Date(0),
+});
+
+
+
+export const resetBookingReminders = (
+  booking: IBooking
+): void => {
+  const [reminder] = createBookingEmails(
+    booking.dateTime,
+    new Date(),
+    true
+  );
+
   if (!booking.emailNotifications?.length) {
-    booking.emailNotifications = reminders;
+    booking.emailNotifications = [reminder];
     return;
   }
-  // Change reminder paths only. A concurrent confirmation worker may have
-  // updated its delivery state since this controller loaded the booking.
-  let reminderIndex = 0;
-  booking.emailNotifications.forEach((email, index) => {
-    if (email.kind === 'reminder') booking.set(`emailNotifications.${index}`, reminders[reminderIndex++]);
-  });
-};
 
+  let reminderFound = false;
+
+  booking.emailNotifications.forEach((email, index) => {
+    if (email.kind !== 'reminder') return;
+
+    if (email.audience === 'office' && !reminderFound) {
+      booking.set(
+        `emailNotifications.${index}`,
+        reminder
+      );
+
+      reminderFound = true;
+    } else {
+      booking.set(
+        `emailNotifications.${index}.state`,
+        'skipped'
+      );
+    }
+  });
+
+  if (!reminderFound) {
+    booking.emailNotifications.push(reminder);
+  }
+};
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, character => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[character]!));
 
-const buildPayload = async (booking: IBooking, email: BookingEmail): Promise<SessionEmailPayload | null> => {
-  const [student, mentor] = await Promise.all([
+
+
+
+const buildPayload = async (
+  booking: IBooking,
+  email: BookingEmail
+): Promise<SessionEmailPayload | null> => {
+
+  const [student, mentor, staff] = await Promise.all([
     User.findById(booking.student).select('name email'),
+
     User.findById(booking.mentor).select('name'),
+
+    User.find({
+      role: { $in: ['admin', 'superadmin'] },
+      isActive: true,
+    }).select('email'),
   ]);
+
   const learnerEmail = student?.email?.trim();
-  if (email.audience === 'learner' && (!learnerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(learnerEmail))) return null;
+
+  const isValidEmail = (value?: string): value is string =>
+    Boolean(
+      value &&
+      /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)
+    );
+
+const staffEmails = [
+  ...new Set([
+    SESSION_EMAIL_ADDRESS,
+    'manasvi@britinstitute.uk',
+    ...staff
+      .map(user => user.email?.trim().toLowerCase())
+      .filter(isValidEmail),
+  ]),
+];
+  const recipients =
+    email.audience === 'learner'
+      ? isValidEmail(learnerEmail)
+        ? [learnerEmail]
+        : []
+      : staffEmails;
+
+  if (!recipients.length) return null;
+
   const when = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Europe/London', dateStyle: 'full', timeStyle: 'short',
+    timeZone: 'Europe/London',
+    dateStyle: 'full',
+    timeStyle: 'short',
   }).format(booking.dateTime);
-  const subject = email.kind === 'confirmation' ? '1:1 mentor session booking received' : 'Reminder: upcoming 1:1 mentor session';
-  const introduction = email.kind === 'confirmation'
-    ? 'Your 1:1 session booking request has been received.'
-    : 'Your 1:1 session is coming up. Please review the session details below.';
-  // Only the participant link may be included; never include Zoom's host URL.
-  const joinUrl = booking.status === 'accepted' && /^https?:\/\//i.test(booking.meetingLink || '') ? booking.meetingLink : undefined;
+
+  let subject = '';
+  let introduction = '';
+
+  switch (email.kind) {
+
+    case 'confirmation':
+      subject = 'New Mentoring Session Request';
+      introduction =
+        'A student has requested a one-to-one mentoring session. Please review the request in your LMS.';
+      break;
+
+    case 'approval':
+      subject = 'Your Mentoring Session Has Been Approved';
+      introduction =
+        'Your mentoring session has been approved. Please join at the scheduled time.';
+      break;
+
+    case 'reminder':
+      subject = 'Reminder: Upcoming Mentoring Session';
+      introduction =
+        'You have an upcoming one-to-one mentoring session. Please check the scheduled time below.';
+      break;
+
+    case 'completion':
+      subject = 'Mentoring Session Completed';
+      introduction =
+        'The following mentoring session has been marked as completed in the LMS.';
+      break;
+
+    case 'feedbackSubmitted':
+      subject = 'New Mentoring Session Feedback';
+      introduction = 'A student has submitted feedback for a completed mentoring session.';
+      break;
+
+    case 'feedback':
+      subject = 'Share Your Mentoring Session Feedback';
+      introduction =
+        'Please visit the Mentoring section of your LMS to share your session feedback.';
+      break;
+  }
+
   const lines = [
-    email.audience === 'learner' ? `Hello ${student?.name || 'learner'},` : 'Hello Brit Institute team,',
-    email.audience === 'learner' ? introduction : (email.kind === 'confirmation' ? 'A learner has booked a 1:1 mentor session.' : 'A learner has an upcoming 1:1 mentor session.'),
-    `Learner: ${student?.name || 'Learner'}`,
-    ...(email.audience === 'office' ? [`Learner email: ${learnerEmail || 'Not provided in learner profile'}`] : []),
+    email.audience === 'learner'
+      ? `Hello ${student?.name || 'Learner'},`
+      : 'Hello Brit Institute team,',
+
+    introduction,
+
+    `Student: ${student?.name || 'Learner'}`,
+
+    ...(email.audience === 'office'
+      ? [`Student email: ${learnerEmail || 'Not provided'}`]
+      : []),
+
     `Mentor: ${mentor?.name || 'Assigned mentor'}`,
+
     `Topic: ${booking.topic}`,
-    `When: ${when} (Europe/London, UK time)`,
+
+    `Session date and time: ${when} (UK Time)`,
+
     `Duration: ${booking.duration} minutes`,
-    `Status: ${booking.status === 'pending' ? 'Awaiting mentor approval' : 'Accepted'}`,
+
+    ...(email.kind === 'feedbackSubmitted' && booking.feedback
+      ? [
+          `Rating: ${booking.feedback.rating}/5`,
+          `Query resolved: ${booking.feedback.queryResolved}`,
+          `Student feedback: ${booking.feedback.comment || 'No additional comments'}`,
+        ]
+      : []),
+
+    `Status: ${
+      booking.status === 'pending'
+        ? 'Pending Approval'
+        : booking.status === 'accepted'
+          ? 'Approved'
+          : booking.status === 'completed'
+            ? 'Completed'
+            : 'Cancelled'
+    }`,
+
     `Booking reference: ${booking._id}`,
-    joinUrl ? `Join session: ${joinUrl}` : 'The meeting link will be available in your LMS after mentor approval.',
-    'Please check your LMS for the latest session details.',
+
+    ...(email.kind === 'approval' &&
+        booking.status === 'accepted' &&
+        /^https?:\/\//i.test(booking.meetingLink || '')
+      ? [`Join session: ${booking.meetingLink}`]
+      : []),
+
+    'Please check your LMS for further details.',
+
+    'Regards,',
+
     'Brit Institute',
   ];
+
   return {
     from: `Brit Institute <${SESSION_EMAIL_ADDRESS}>`,
-    to: [email.audience === 'learner' ? learnerEmail! : SESSION_EMAIL_ADDRESS],
+
+    to: recipients,
+
     reply_to: SESSION_EMAIL_ADDRESS,
+
     subject: `Brit Institute | ${subject}`,
+
     text: lines.join('\n\n'),
-    html: lines.map(line => `<p>${escapeHtml(line)}</p>`).join('\n'),
+
+    html: lines
+      .map(line => `<p>${escapeHtml(line)}</p>`)
+      .join('\n'),
   };
 };
 
@@ -95,15 +278,70 @@ const reserveDailySlot = async (key: string, now: Date): Promise<boolean> => {
   }, { $addToSet: { keys: key } });
 };
 
+
+const getEmailBookingFilter = (
+  email: BookingEmail,
+  now: Date
+): Record<string, unknown> => {
+  switch (email.kind) {
+
+    // Post-session emails
+    case 'completion':
+    case 'feedback':
+    case 'feedbackSubmitted':
+      return {
+        status: 'completed',
+      };
+
+    // Pre-session emails
+    case 'approval':
+    case 'reminder':
+      return {
+        status: 'accepted',
+        dateTime: {
+          $gt: now,
+          $eq: email.sessionAt,
+        },
+      };
+
+    // New booking notification
+    case 'confirmation':
+      return {
+        status: { $in: ACTIVE_STATUSES },
+        dateTime: {
+          $gt: now,
+          $eq: email.sessionAt,
+        },
+      };
+  }
+
+  return {
+    _id: { $exists: false },
+  };
+};
+
+
 export const processBookingEmails = async (bookingId: string, now = new Date()): Promise<void> => {
   if (!config.resendApiKey) return;
   const booking = await Booking.findById(bookingId).select('+emailNotifications');
-  if (!booking || !ACTIVE_STATUSES.includes(booking.status) || booking.dateTime <= now) return;
+ if (!booking || booking.status === 'cancelled') return;
   for (const candidate of booking.emailNotifications || []) {
+    if (
+  candidate.audience === 'learner' &&
+  ['confirmation', 'reminder'].includes(candidate.kind)
+) {
+  continue;
+}
+
+const eligibilityFilter = getEmailBookingFilter(
+  candidate,
+  now
+);
     if (candidate.state !== 'pending' || candidate.nextAttemptAt > now || candidate.lockedUntil > now) continue;
     const token = randomUUID();
     const claimed = await Booking.findOneAndUpdate({
-      _id: bookingId, status: { $in: ACTIVE_STATUSES }, dateTime: { $gt: now },
+      _id: bookingId,
+...eligibilityFilter,
       emailNotifications: { $elemMatch: {
         _id: candidate._id, state: 'pending', nextAttemptAt: { $lte: now }, lockedUntil: { $lte: now },
       } },
@@ -122,8 +360,6 @@ export const processBookingEmails = async (bookingId: string, now = new Date()):
         await update({ state: 'skipped', lastError: 'Session schedule changed' });
         continue;
       }
-      // Resend only retains idempotency keys for 24 hours. Stop ambiguous retries
-      // before that expires, rather than risk delivering a duplicate email.
       if (email.firstAttemptAt && now.getTime() - email.firstAttemptAt.getTime() >= 23 * 60 * 60 * 1000) {
         await update({ state: 'failed', lastError: 'Retry window expired; check Resend delivery history before retrying manually' });
         console.error(`Session email ${email._id}: retry window expired`);
@@ -141,17 +377,19 @@ export const processBookingEmails = async (bookingId: string, now = new Date()):
         console.warn('Session emails: 100-email daily safety limit reached');
         continue;
       }
-      // Freeze the complete payload before the HTTP call. Retries must use the
-      // same body as well as the same idempotency key, even if a profile changes.
       await Booking.updateOne(filter, { $set: {
         'emailNotifications.$.payload': payload,
         'emailNotifications.$.firstAttemptAt': email.firstAttemptAt || now,
       } });
-      // Check cancellation/rescheduling again immediately before the side effect.
+ 
       const stillActive = await Booking.exists({
-        ...filter, status: { $in: ACTIVE_STATUSES }, dateTime: { $gt: now },
-      });
-      if (!stillActive) continue;
+  ...filter,
+  ...getEmailBookingFilter(email, new Date()),
+});
+      if (!stillActive) {
+        await update({ state: 'skipped', lastError: 'Booking status or schedule changed' });
+        continue;
+      }
       const providerId = await sendSessionEmail(payload, key);
       await update({ state: 'sent', providerId, sentAt: now, lastError: '' });
     } catch (error) {
@@ -166,20 +404,148 @@ export const processBookingEmails = async (bookingId: string, now = new Date()):
   }
 };
 
-export const processDueBookingEmails = async (now = new Date()): Promise<void> => {
+
+export const processDueBookingEmails = async (
+  now = new Date()
+): Promise<void> => {
+
   if (!config.resendApiKey) return;
-  await Booking.updateMany({
-    $or: [{ status: { $nin: ACTIVE_STATUSES } }, { dateTime: { $lte: now } }],
-    'emailNotifications.state': 'pending',
-  }, { $set: { 'emailNotifications.$[email].state': 'skipped' } }, { arrayFilters: [{ 'email.state': 'pending' }] });
+
+  await Booking.updateMany(
+    {
+      status: 'cancelled',
+      'emailNotifications.state': 'pending',
+    },
+    {
+      $set: {
+        'emailNotifications.$[email].state': 'skipped',
+      },
+    },
+    {
+      arrayFilters: [
+        { 'email.state': 'pending' },
+      ],
+    }
+  );
+
+  await Booking.updateMany(
+    {
+      emailNotifications: {
+        $elemMatch: {
+          audience: 'learner',
+          kind: { $in: ['confirmation', 'reminder'] },
+          state: 'pending',
+        },
+      },
+    },
+    {
+      $set: {
+        'emailNotifications.$[email].state': 'skipped',
+      },
+    },
+    {
+      arrayFilters: [
+        {
+          'email.audience': 'learner',
+          'email.kind': {
+            $in: ['confirmation', 'reminder'],
+          },
+          'email.state': 'pending',
+        },
+      ],
+    }
+  );
+
+  await Booking.updateMany(
+    {
+      $or: [
+        { dateTime: { $lte: now } },
+        { status: 'completed' },
+      ],
+      'emailNotifications.state': 'pending',
+    },
+    {
+      $set: {
+        'emailNotifications.$[email].state': 'skipped',
+      },
+    },
+    {
+      arrayFilters: [
+        {
+          'email.state': 'pending',
+          'email.kind': {
+            $in: [
+              'confirmation',
+              'reminder',
+              'approval',
+            ],
+          },
+        },
+      ],
+    }
+  );
+
   const due = await Booking.find({
-    status: { $in: ACTIVE_STATUSES }, dateTime: { $gt: now },
-    emailNotifications: { $elemMatch: { state: 'pending', nextAttemptAt: { $lte: now }, lockedUntil: { $lte: now } } },
-  }).select('_id').sort({ 'emailNotifications.nextAttemptAt': 1 }).limit(100);
-  for (const booking of due) await processBookingEmails(String(booking._id), now);
+    $or: [
+      {
+        status: 'pending',
+        dateTime: { $gt: now },
+        emailNotifications: {
+          $elemMatch: {
+            kind: 'confirmation',
+            audience: 'office',
+            state: 'pending',
+            nextAttemptAt: { $lte: now },
+            lockedUntil: { $lte: now },
+          },
+        },
+      },
+      {
+        status: 'accepted',
+        dateTime: { $gt: now },
+        emailNotifications: {
+          $elemMatch: {
+            kind: {
+              $in: [
+                'confirmation',
+                'reminder',
+                'approval',
+              ],
+            },
+            state: 'pending',
+            nextAttemptAt: { $lte: now },
+            lockedUntil: { $lte: now },
+          },
+        },
+      },
+      {
+        status: 'completed',
+        emailNotifications: {
+          $elemMatch: {
+            kind: {
+              $in: ['completion', 'feedback', 'feedbackSubmitted'],
+            },
+            state: 'pending',
+            nextAttemptAt: { $lte: now },
+            lockedUntil: { $lte: now },
+          },
+        },
+      },
+    ],
+  })
+    .select('_id')
+    .sort({ 'emailNotifications.nextAttemptAt': 1 })
+    .limit(100);
+
+  for (const booking of due) {
+    await processBookingEmails(
+      String(booking._id),
+      now
+    );
+  }
 };
 
-// Booking success must never depend on the availability of the email provider.
+
 export const dispatchBookingEmails = (bookingId: string): void => {
   void processBookingEmails(bookingId).catch(() => console.error(`Session email worker failed for booking ${bookingId}; retry queued`));
 };
