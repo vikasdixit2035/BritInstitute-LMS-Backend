@@ -308,22 +308,73 @@ export const startLiveClass = async (req: AuthRequest, res: Response): Promise<v
   }
 };
 
-export const endLiveClass = async (req: AuthRequest, res: Response): Promise<void> => {
+export const endLiveClass = async (
+  req: AuthRequest,
+  res: Response
+): Promise<void> => {
+
   try {
-    const cls = await LiveClass.findById(req.params.id);
+
+    const cls = await LiveClass.findById(
+      req.params.id
+    );
+
     if (!cls) {
-      res.status(404).json({ success: false, message: 'Live class not found' });
+      res.status(404).json({
+        success: false,
+        message: 'Live class not found',
+      });
       return;
     }
 
-    if (cls.status !== 'ended') {
-      await autoMarkAbsent(String(cls._id));
+    if (cls.status === 'ended') {
+      res.json({
+        success: true,
+        liveClass: cls,
+      });
+      return;
     }
 
-    const updated = await LiveClass.findById(req.params.id);
-    res.json({ success: true, liveClass: updated });
+    if (cls.status !== 'live') {
+      res.status(409).json({
+        success: false,
+        message: 'Class must be started before ending',
+      });
+      return;
+    }
+
+    await autoMarkAbsent(
+      String(cls._id),
+      true
+    );
+
+    const updated = await LiveClass.findById(
+      cls._id
+    );
+
+    if (!updated || updated.status !== 'ended') {
+      res.status(409).json({
+        success: false,
+        message: 'Class status changed. Please retry.',
+      });
+      return;
+    }
+
+    res.json({
+      success: true,
+      liveClass: updated,
+      message:
+        'Class ended. Attendance verification pending.',
+    });
+
   } catch (err) {
-    sendLiveClassError(res, err, 'Unable to end live class. Please try again.');
+
+    sendLiveClassError(
+      res,
+      err,
+      'Unable to end live class. Please try again.'
+    );
+
   }
 };
 
@@ -601,24 +652,84 @@ export const getStudentAttendance = async (req: AuthRequest, res: Response): Pro
 };
 
 // Background use: auto-mark absent after class ends
-export const autoMarkAbsent = async (liveClassId: string): Promise<void> => {
-  const cls = await LiveClass.findById(liveClassId);
-  if (!cls) return;
+export const autoMarkAbsent = async (
+  liveClassId: string,
+  explicitlyEnded = false
+): Promise<void> => {
 
-  const batch = await Batch.findById(cls.batch).populate('students');
-  if (batch && batch.students) {
-    for (const student of batch.students as unknown as { _id: string, isActive: boolean }[]) {
-      if (!student.isActive) continue;
-      // Only create if no attendance record exists yet
-      await Attendance.findOneAndUpdate(
-        { liveClass: cls._id, student: student._id },
-        { $setOnInsert: { liveClass: cls._id, student: student._id, batch: cls.batch, status: 'absent', markedAt: new Date() } },
-        { upsert: true, new: false }
-      );
-    }
+  if (!mongoose.isValidObjectId(liveClassId)) {
+    return;
   }
 
-  // Mark class as ended only when the teacher/admin closes it or an explicit end action runs.
-  await LiveClass.findByIdAndUpdate(liveClassId, { status: 'ended', endedAt: new Date() });
-  console.log(`📋 Auto-marked absent for class ${cls.classNumber} (${cls.topic})`);
+  const cls = await LiveClass.findById(liveClassId);
+
+  if (!cls || cls.status === 'ended') {
+    return;
+  }
+
+  const now = new Date();
+
+  const scheduledStart =
+    new Date(cls.scheduledAt).getTime();
+
+  const scheduledEnd =
+    scheduledStart + cls.duration * 60 * 1000;
+
+  // Never close an upcoming class.
+  if (now.getTime() < scheduledStart) {
+    return;
+  }
+
+  // Automatic expiry must never close a running class.
+  if (!explicitlyEnded && cls.status === 'live') {
+    return;
+  }
+
+  // Automatic expiry only after scheduled end.
+  if (
+    !explicitlyEnded &&
+    now.getTime() < scheduledEnd
+  ) {
+    return;
+  }
+
+  // Explicit end requires a running class.
+  if (
+    explicitlyEnded &&
+    cls.status !== 'live'
+  ) {
+    return;
+  }
+
+  // Atomic status update.
+  const result = await LiveClass.updateOne(
+    {
+      _id: cls._id,
+      status: cls.status,
+      scheduledAt: cls.scheduledAt,
+      duration: cls.duration,
+    },
+    {
+      $set: {
+        status: 'ended',
+        endedAt: now,
+        zoomAttendanceSyncStatus: 'pending',
+      },
+    },
+    {
+      runValidators: true,
+    }
+  );
+
+  if (result.modifiedCount === 0) {
+    return;
+  }
+
+  // Do not create unverified absent records.
+  // Zoom verification will determine attendance.
+
+  console.log(
+    `[Attendance] Class ${cls.classNumber} ended. ` +
+    `Awaiting attendance verification.`
+  );
 };

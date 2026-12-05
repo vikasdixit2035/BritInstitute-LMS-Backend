@@ -1,3 +1,4 @@
+import { attendanceScope, finishedForAttendance } from '../services/attendanceScope.service';
 
 import { Request, Response } from 'express';
 import mongoose from 'mongoose';
@@ -39,103 +40,11 @@ export const getStudentClassReport = async (
       return;
     }
 
-    // const batches = await Batch.find({
-    //   students: studentId,
-    // })
-    //   .select('_id name')
-    //   .lean();
-
-    // const batchIds = batches.map(batch => batch._id);
-
-    // Fetch current and historical batch information
-const [
-  currentBatches,
-  attendanceBatchIds,
-  progressBatchIds,
-  historicalClassIds,
-  historicalLectureIds,
-] = await Promise.all([
-  Batch.find({
-    students: studentId,
-  })
-    .select('_id name')
-    .lean(),
-
-  Attendance.distinct('batch', {
-    student: studentId,
-  }),
-
-  LectureProgress.distinct('batch', {
-    student: studentId,
-  }),
-
-  Attendance.distinct('liveClass', {
-    student: studentId,
-  }),
-
-  LectureProgress.distinct('lecture', {
-    student: studentId,
-  }),
-]);
-
-const currentBatchIds = currentBatches.map(
-  batch => batch._id
-);
-
-// Fetch historical recordings to identify linked classes
-const historicalRecordings = await RecordedLecture.find({
-  _id: { $in: historicalLectureIds },
-})
-  .select('_id batch liveClass')
-  .lean();
-
-// Combine all current and previous batch IDs
-const allBatchIds = [
-  ...new Set([
-    ...currentBatchIds.map(id => String(id)),
-    ...attendanceBatchIds.map(id => String(id)),
-    ...progressBatchIds.map(id => String(id)),
-    ...historicalRecordings.map(item => String(item.batch)),
-  ]),
-].filter(id => mongoose.isValidObjectId(id));
-
-const batches = await Batch.find({
-  _id: { $in: allBatchIds },
-})
-  .select('_id name')
-  .lean();
-
-const batchIds = batches.map(batch => batch._id);
-
-const eligibleHistoricalClassIds = [
-  ...new Set([
-    ...historicalClassIds.map(id => String(id)),
-    ...historicalRecordings
-      .filter(item => item.liveClass)
-      .map(item => String(item.liveClass)),
-  ]),
-];
-
-    // const classes = await LiveClass.find({
-    //   batch: { $in: batchIds },
-    // })
-
-    const classes = await LiveClass.find({
-  $or: [
-    {
-      batch: { $in: currentBatchIds },
-    },
-    {
-      _id: { $in: eligibleHistoricalClassIds },
-      batch: { $in: batchIds },
-    },
-  ],
-})
-      .select(
-        '_id batch classNumber topic scheduledAt duration status zoomAttendanceSyncStatus'
-      )
-      .sort({ scheduledAt: -1 })
-      .lean();
+    const scope = await attendanceScope(studentId);
+    const currentBatchIds = [...scope.currentIds];
+    const historicalLectureIds = scope.historicalLectureIds;
+    const batches = await Batch.find({ _id: { $in: scope.batchIds } }).select('_id name').lean();
+    const classes = scope.classes;
 
     const classIds = classes.map(cls => cls._id);
 
@@ -149,21 +58,7 @@ const eligibleHistoricalClassIds = [
       //   batch: { $in: batchIds },
       // })
 
-      RecordedLecture.find({
-  $or: [
-    {
-      batch: { $in: currentBatchIds },
-    },
-    {
-      _id: { $in: historicalLectureIds },
-      batch: { $in: batchIds },
-    },
-    {
-      liveClass: { $in: classIds },
-      batch: { $in: batchIds },
-    },
-  ],
-})
+      RecordedLecture.find({ $or: [{ batch: { $in: currentBatchIds } }, { _id: { $in: historicalLectureIds } }] })
         .select(
           '_id liveClass batch title recordingStatus recordingStartedAt recordingCompletedAt'
         )
@@ -179,23 +74,23 @@ const eligibleHistoricalClassIds = [
 
     const attendanceByClass = new Map(
       attendanceRecords.map(item => [
-        `${item.batch}:${item.liveClass}`,
+        String(item.liveClass),
         item,
       ])
     );
 
     const recordingByClass = new Map(
-      recordings
+      [...recordings].sort((a, b) => Number(progressRecords.some(p => String(p.lecture) === String(a._id) && p.isCompleted && a.recordingStatus === 'available')) - Number(progressRecords.some(p => String(p.lecture) === String(b._id) && p.isCompleted && b.recordingStatus === 'available')))
         .filter(item => item.liveClass)
         .map(item => [
-          `${item.batch}:${item.liveClass}`,
+          String(item.liveClass),
           item,
         ] as const)
     );
 
     const progressByLecture = new Map(
       progressRecords.map(item => [
-        `${item.batch}:${item.lecture}`,
+        String(item.lecture),
         item,
       ])
     );
@@ -211,14 +106,14 @@ const eligibleHistoricalClassIds = [
       const classId = String(cls._id);
       const batchId = String(cls.batch);
 
-     const key = `${batchId}:${classId}` as const;
+     const key = classId;
 
       const attendance = attendanceByClass.get(key);
       const recording = recordingByClass.get(key);
 
       const progress = recording
         ? progressByLecture.get(
-            `${batchId}:${recording._id}`
+            String(recording._id)
           )
         : undefined;
 
@@ -226,7 +121,6 @@ const eligibleHistoricalClassIds = [
         cls.status === 'scheduled' &&
         new Date(cls.scheduledAt).getTime() > Date.now();
 
-      const isEnded = cls.status === 'ended';
 
       let liveStatus:
         | 'present'
@@ -234,34 +128,10 @@ const eligibleHistoricalClassIds = [
         | 'pending'
         | 'unresolved' = 'unresolved';
 
-      // if (isUpcoming) {
-      //   liveStatus = 'pending';
-      // } else if (attendance?.isManualOverride) {
-      //   liveStatus = attendance.status;
-      // } else if (
-      //   attendance?.status === 'present' &&
-      //   attendance.attendanceSource === 'live'
-      // ) {
-      //   liveStatus = 'present';
-      // } else if (
-      //   isEnded &&
-      //   cls.zoomAttendanceSyncStatus === 'completed'
-      // ) {
-      //   liveStatus = 'absent';
-      // }
-      if (isUpcoming) {
-  liveStatus = 'pending';
-} else if (attendance?.isManualOverride) {
-  liveStatus = attendance.status;
-} else if (attendance?.attendanceSource === 'recorded') {
-  liveStatus = 'unresolved';
-} else if (attendance?.status === 'present') {
-  liveStatus = 'present';
-} else if (attendance?.status === 'absent') {
-  liveStatus = 'absent';
-} else {
-  liveStatus = 'unresolved';
-}
+      if (!finishedForAttendance(cls)) liveStatus = 'pending';
+      else if (attendance?.isManualOverride === true) liveStatus = attendance.status;
+      else if (attendance?.status === 'present' && attendance.attendanceSource === 'live') liveStatus = 'present';
+      else if (attendance?.status === 'absent' && cls.zoomAttendanceSyncStatus === 'completed' && scope.datedClassIds.has(classId)) liveStatus = 'absent';
 
       let recordedStatus:
         | 'completed'
@@ -288,7 +158,7 @@ const eligibleHistoricalClassIds = [
         recordedStatus === 'completed';
 
       const covered =
-        !isUpcoming && (livePresent || recordedCompleted);
+        finishedForAttendance(cls) && (livePresent || recordedCompleted);
 
       return {
         classId,
@@ -326,7 +196,7 @@ const eligibleHistoricalClassIds = [
           verifiedDurationSeconds: null,
 
           canEdit:
-            !isUpcoming && cls.status !== 'scheduled',
+            finishedForAttendance(cls),
         },
 
         recording: recording
@@ -351,7 +221,7 @@ const eligibleHistoricalClassIds = [
 
         overallCoverage: covered
           ? 'completed'
-          : isUpcoming
+          : liveStatus === 'pending' || liveStatus === 'unresolved'
             ? 'pending'
             : 'incomplete',
       };
@@ -359,7 +229,7 @@ const eligibleHistoricalClassIds = [
 
     const recordingDetails = recordings.map(recording => {
       const progress = progressByLecture.get(
-        `${recording.batch}:${recording._id}`
+        String(recording._id)
       );
 
       const available =
@@ -389,7 +259,7 @@ const eligibleHistoricalClassIds = [
     });
 
     const conductedClasses = rows.filter(
-      row => row.classStatus === 'ended' && !row.isUpcoming
+      row => row.classStatus === 'ended' && !row.isUpcoming && row.live.status !== 'pending'
     );
 
     const liveAttended = conductedClasses.filter(
@@ -423,10 +293,9 @@ const eligibleHistoricalClassIds = [
 
     const totalConducted = conductedClasses.length;
 
-    const percentage = (count: number) =>
-      totalConducted > 0
-        ? Number(((count / totalConducted) * 100).toFixed(2))
-        : 0;
+    const verifiedLiveClasses = liveAttended + liveAbsent;
+    const eligibleOverallClasses = conductedClasses.filter(row => row.live.status === 'present' || row.live.status === 'absent' || row.overallCoverage === 'completed').length;
+    const percentage = (count: number, total: number) => total ? Math.round(count / total * 100) : 0;
 
     res.status(200).json({
       success: true,
@@ -442,6 +311,8 @@ const eligibleHistoricalClassIds = [
           totalClasses: rows.length,
 
           totalConductedClasses: totalConducted,
+          verifiedLiveClasses,
+          eligibleOverallClasses,
 
           upcomingClasses: rows.filter(
             row => row.isUpcoming
@@ -451,7 +322,7 @@ const eligibleHistoricalClassIds = [
           liveAbsent,
 
           liveAttendancePercentage:
-            percentage(liveAttended),
+            percentage(liveAttended, verifiedLiveClasses),
 
           totalRecordedLectures:
             recordingDetails.length,
@@ -469,7 +340,7 @@ const eligibleHistoricalClassIds = [
           coveredClasses,
 
           overallCoveragePercentage:
-            percentage(coveredClasses),
+            percentage(coveredClasses, eligibleOverallClasses),
 
           manualAttendanceCount: rows.filter(
             row => row.attendance.isManualOverride

@@ -432,6 +432,9 @@ export const syncZoomAttendanceForLiveClass = async (
   );
 
 
+
+  // Unresolved learners remain pending until verified.
+  // An unmatched-free participant report alone cannot prove absence.
   const allResolved =
     unresolvedStudents.length === 0;
 

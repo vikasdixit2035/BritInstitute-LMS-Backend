@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import { Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { Readable } from 'stream';
@@ -186,6 +187,8 @@ export const getStudentLectures = async (req: AuthRequest, res: Response): Promi
           ...toStudentLecture(lec),
           isCompleted: prog ? prog.isCompleted : false,
           watchDuration: prog ? prog.watchDuration : 0,
+          lastPosition: prog?.lastPosition ?? 0,
+          verifiedWatchSeconds: prog?.verifiedWatchSeconds ?? 0,
         };
       })
     );
@@ -197,46 +200,35 @@ export const getStudentLectures = async (req: AuthRequest, res: Response): Promi
 
 export const updateProgress = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { id } = req.params; // lecture ID
-    const { watchDuration, isCompleted, playbackPosition } = req.body;
+    const id = req.params.id;
     const student = req.user!.id;
-
+    const { playbackPosition, playbackSessionId, playing } = req.body;
+    if (!mongoose.isValidObjectId(id) || typeof playbackPosition !== 'number' || !Number.isFinite(playbackPosition) || playbackPosition < 0) {
+      res.status(400).json({success:false, message:'Invalid playback progress'}); return;
+    }
     const lecture = await RecordedLecture.findById(id);
-    if (!lecture) {
-      res.status(404).json({ success: false, message: 'Lecture not found' });
-      return;
-    }
-
-    const hasAccess = await canAccessLecture(lecture, req.user!);
-    if (!hasAccess) {
-      res.status(403).json({ success: false, message: 'You do not have access to this recorded lecture' });
-      return;
-    }
-
-    const nextPosition = Number(playbackPosition);
-    const progressSet: Record<string, unknown> = { lecture: id, student, batch: lecture.batch };
-    if (Number.isFinite(nextPosition) && nextPosition >= 0) {
-      progressSet.lastPosition = nextPosition;
-    }
-
-    const prog = await LectureProgress.findOneAndUpdate(
-      { lecture: id, student },
-      {
-        $set: progressSet,
-        $max: { watchDuration: watchDuration || 0 }
-      },
-      { upsert: true, new: true }
-    );
-
-    if (isCompleted && !prog.isCompleted) {
-       prog.isCompleted = true;
-       await prog.save();
-    }
-
-    res.json({ success: true, progress: prog });
-  } catch (err) {
-    res.status(500).json({ success: false, message: 'Server error', error: err });
-  }
+    if (!lecture) { res.status(404).json({success:false,message:'Lecture not found'}); return; }
+    if (!(await canAccessLecture(lecture, req.user!))) { res.status(403).json({success:false,message:'Access denied'}); return; }
+    if (lecture.recordingStatus !== 'available') { res.status(409).json({success:false,message:'Recording unavailable'}); return; }
+    const session = await mongoose.startSession();
+    let progress;
+    try {
+      await session.withTransaction(async () => {
+        const previous = await LectureProgress.findOne({lecture:id,student}).session(session);
+        const now = new Date();
+        const validSession = typeof playbackSessionId === 'string' && playbackSessionId.length > 0 && playbackSessionId.length <= 100;
+        let credit = 0;
+        if (validSession && playing === true && previous?.heartbeatPlaying && previous.playbackSessionId === playbackSessionId && previous.lastHeartbeatAt && previous.lastHeartbeatPosition !== undefined) {
+          const elapsed = (+now - +previous.lastHeartbeatAt) / 1000;
+          const movement = playbackPosition - previous.lastHeartbeatPosition;
+          if (elapsed >= 1 && elapsed <= 15 && movement > 0 && movement <= elapsed * 2 + 0.5) credit = Math.min(elapsed, movement);
+        }
+        const verified = (previous?.verifiedWatchSeconds ?? 0) + credit;
+        progress = await LectureProgress.findOneAndUpdate({lecture:id,student}, {$set:{batch:lecture.batch,lastPosition:playbackPosition,verifiedWatchSeconds:verified,watchDuration:Math.max(previous?.watchDuration ?? 0, Math.floor(verified)),isCompleted:previous?.isCompleted === true || verified >= 600,lastHeartbeatAt:now,lastHeartbeatPosition:playbackPosition,playbackSessionId:validSession ? playbackSessionId : '',heartbeatPlaying:validSession && playing === true}}, {session,upsert:true,new:true,runValidators:true});
+      });
+    } finally { await session.endSession(); }
+    res.json({success:true,progress});
+  } catch (error) { console.error('Recording progress error',error); res.status(500).json({success:false,message:'Unable to save progress'}); }
 };
 
 export const getAllLectures = async (_req: AuthRequest, res: Response): Promise<void> => {

@@ -1,4 +1,4 @@
-
+import { attendanceScope, finishedForAttendance } from '../services/attendanceScope.service';
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth.middleware';
 
@@ -27,16 +27,7 @@ const getClassEndAt = (liveClass: {
       liveClass.duration * 60 * 1000
   );
 
-const isFinishedClass = (liveClass: {
-  status?: string;
-  scheduledAt: Date;
-  duration: number;
-}) =>
-  liveClass.status === 'ended' ||
-  (
-    liveClass.status !== 'live' &&
-    getClassEndAt(liveClass).getTime() < Date.now()
-  );
+const isFinishedClass = finishedForAttendance;
 
 const getStudentPortalSnapshot = async (
   studentId: string
@@ -51,6 +42,7 @@ const getStudentPortalSnapshot = async (
     .sort({ startDate: -1 });
 
   const batchIds = batches.map(batch => batch._id);
+  const scope = await attendanceScope(studentId);
 
   // Load student data
   const [
@@ -63,17 +55,13 @@ const getStudentPortalSnapshot = async (
     curriculums,
   ] = await Promise.all([
 
-    LiveClass.find({
-      batch: { $in: batchIds },
-    }).sort({ scheduledAt: -1 }),
+    Promise.resolve(scope.classes),
 
     Assignment.find({
       batch: { $in: batchIds },
     }).sort({ dueDate: 1 }),
 
-    RecordedLecture.find({
-      batch: { $in: batchIds },
-    }).sort({ order: 1, createdAt: -1 }),
+    RecordedLecture.find({ $or: [{ batch: { $in: batchIds } }, { _id: { $in: scope.historicalLectureIds } }] }).sort({ order: 1, createdAt: -1 }),
 
     AssignmentSubmission.find({
       student: studentId,
@@ -238,7 +226,7 @@ const getStudentPortalSnapshot = async (
 
       // Only confirm absence after Zoom sync
       return (
-        liveClass.zoomAttendanceSyncStatus === 'completed'
+        attendance?.status === 'absent' && liveClass.zoomAttendanceSyncStatus === 'completed' && scope.datedClassIds.has(String(liveClass._id))
       );
     }
   );
@@ -283,17 +271,10 @@ const getStudentPortalSnapshot = async (
   );
 
   // Missed live but completed recorded lecture
-  const recordedOnlyClasses = finishedClasses.filter(
-    liveClass => {
-
-      const classId = String(liveClass._id);
-
-      return (
-        missedClassIds.has(classId) &&
-        recordedCompletedClassIds.has(classId)
-      );
-    }
-  );
+  const recordedOnlyClasses = finishedClasses.filter(liveClass => {
+    const classId = String(liveClass._id);
+    return !presentClassIds.has(classId) && recordedCompletedClassIds.has(classId);
+  });
 
   // Manual attendance correction count
   const manualAttendanceCount =
@@ -396,15 +377,9 @@ const getStudentPortalSnapshot = async (
 
   // Live attendance percentage
   // Upcoming classes are excluded.
-  const attendanceRate = finishedClasses.length
-    ? clampPercent(
-        Math.round(
-          (
-            attendedClasses.length /
-            finishedClasses.length
-          ) * 100
-        )
-      )
+  const verifiedLiveClassCount = attendedClasses.length + missedClasses.length;
+  const attendanceRate = verifiedLiveClassCount
+    ? clampPercent(Math.round(attendedClasses.length / verifiedLiveClassCount * 100))
     : 0;
 
   // Recorded lecture completion percentage
@@ -420,17 +395,13 @@ const getStudentPortalSnapshot = async (
     : 0;
 
   // Combined class coverage without double counting
-  const overallCoveragePercentage =
-    finishedClasses.length
-      ? clampPercent(
-          Math.round(
-            (
-              coveredClasses.length /
-              finishedClasses.length
-            ) * 100
-          )
-        )
-      : 0;
+  const eligibleOverallClasses = finishedClasses.filter(liveClass => {
+    const classId = String(liveClass._id);
+    return presentClassIds.has(classId) || missedClassIds.has(classId) || recordedCompletedClassIds.has(classId);
+  });
+  const overallCoveragePercentage = eligibleOverallClasses.length
+    ? clampPercent(Math.round(coveredClasses.length / eligibleOverallClasses.length * 100))
+    : 0;
 
   // Assignment completion
   const assignmentCompletion = assignments.length
@@ -513,6 +484,9 @@ const getStudentPortalSnapshot = async (
       attendedClasses: attendedClasses.length,
       missedClasses: missedClasses.length,
       finishedClasses: finishedClasses.length,
+      verifiedLiveClasses: verifiedLiveClassCount,
+      eligibleOverallClasses: eligibleOverallClasses.length,
+      pendingAttendanceVerification: unresolvedClasses.length,
 
       totalLectures: availableLectures.length,
       completedLectures: completedLectures.length,
@@ -689,7 +663,7 @@ const buildCertificate = (
       value: snapshot.metrics.attendanceRate,
       target: 70,
       passed:
-        snapshot.metrics.attendanceRate >= 70,
+        snapshot.metrics.attendanceRate >= 70 && snapshot.metrics.unresolvedClasses === 0,
     },
     {
       label: 'Assignments submitted',

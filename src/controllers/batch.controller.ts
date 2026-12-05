@@ -9,6 +9,7 @@ import { LiveClass } from '../models/LiveClass.model';
 import { RecordedLecture } from '../models/RecordedLecture.model';
 import { Assignment } from '../models/Assignment.model';
 import { parseUkDateTime } from '../utils/ukTime';
+import { BatchEnrollment } from '../models/BatchEnrollment.model';
 
 const BATCH_DELETE_PIN = '4545';
 
@@ -70,36 +71,164 @@ export const getBatch = async (req: AuthRequest, res: Response): Promise<void> =
 };
 
 // ─── Update Batch ─────────────────────────────────────────────────────────────
-export const updateBatch = async (req: AuthRequest, res: Response): Promise<void> => {
+export const updateBatch = async (
+  req: AuthRequest,
+  res: Response
+): Promise<void> => {
   try {
-    const updates = { ...req.body };
-    if (updates.startDate !== undefined) {
-      const parsedStartDate = parseUkDateTime(updates.startDate);
-      if (!parsedStartDate) {
-        res.status(400).json({ success: false, message: 'Invalid start date' });
-        return;
-      }
-      updates.startDate = parsedStartDate;
-    }
-    if (updates.endDate !== undefined) {
-      const parsedEndDate = updates.endDate ? parseUkDateTime(updates.endDate) : undefined;
-      if (updates.endDate && !parsedEndDate) {
-        res.status(400).json({ success: false, message: 'Invalid end date' });
-        return;
-      }
-      updates.endDate = parsedEndDate;
-    }
+    const { id } = req.params;
 
-    const batch = await Batch.findByIdAndUpdate(req.params.id, updates, { new: true })
-      .populate('course', 'title description')
-      .populate('students', 'name username isActive');
-    if (!batch) {
-      res.status(404).json({ success: false, message: 'Batch not found' });
+    // Validate batch ID
+    if (!mongoose.isValidObjectId(id)) {
+      res.status(400).json({
+        success: false,
+        message: 'Invalid batch ID',
+      });
       return;
     }
-    res.json({ success: true, batch });
-  } catch (err) {
-    res.status(500).json({ success: false, message: 'Server error', error: err });
+
+    // Only allow safe batch fields.
+    // Student enrollment must use dedicated APIs.
+    const allowedFields = [
+      'name',
+      'description',
+      'course',
+      'startDate',
+      'endDate',
+      'isActive',
+    ];
+
+    const updates: Record<string, any> = {};
+
+    for (const field of allowedFields) {
+      if (req.body[field] !== undefined) {
+        updates[field] = req.body[field];
+      }
+    }
+
+    // Find existing batch
+    const existingBatch = await Batch.findById(id);
+
+    if (!existingBatch) {
+      res.status(404).json({
+        success: false,
+        message: 'Batch not found',
+      });
+      return;
+    }
+
+    // Validate start date
+    if (updates.startDate !== undefined) {
+      const parsedStartDate = parseUkDateTime(
+        updates.startDate
+      );
+
+      if (!parsedStartDate) {
+        res.status(400).json({
+          success: false,
+          message: 'Invalid start date',
+        });
+        return;
+      }
+
+      updates.startDate = parsedStartDate;
+    }
+
+    // Validate end date
+    if (updates.endDate !== undefined) {
+      if (updates.endDate) {
+        const parsedEndDate = parseUkDateTime(
+          updates.endDate
+        );
+
+        if (!parsedEndDate) {
+          res.status(400).json({
+            success: false,
+            message: 'Invalid end date',
+          });
+          return;
+        }
+
+        updates.endDate = parsedEndDate;
+      } else {
+        updates.endDate = null;
+      }
+    }
+
+    // Validate final date range
+    const finalStartDate =
+      updates.startDate ?? existingBatch.startDate;
+
+    const finalEndDate =
+      updates.endDate !== undefined
+        ? updates.endDate
+        : existingBatch.endDate;
+
+    if (
+      finalEndDate &&
+      new Date(finalEndDate).getTime() <
+        new Date(finalStartDate).getTime()
+    ) {
+      res.status(400).json({
+        success: false,
+        message: 'End date cannot be before start date',
+      });
+      return;
+    }
+
+    // Prevent invalid course ID
+    if (
+      updates.course !== undefined &&
+      !mongoose.isValidObjectId(updates.course)
+    ) {
+      res.status(400).json({
+        success: false,
+        message: 'Invalid course ID',
+      });
+      return;
+    }
+
+    // Update batch without modifying student enrollment
+    const batch = await Batch.findByIdAndUpdate(
+      id,
+      { $set: updates },
+      {
+        new: true,
+        runValidators: true,
+      }
+    )
+      .populate('course', 'title description')
+      .populate('students', 'name username isActive');
+
+    if (!batch) {
+      res.status(404).json({
+        success: false,
+        message: 'Batch not found',
+      });
+      return;
+    }
+
+    res.json({
+      success: true,
+      message: 'Batch updated successfully',
+      batch,
+    });
+
+  } catch (error) {
+    console.error('Update batch error:', error);
+
+    if (error instanceof mongoose.Error.ValidationError) {
+      res.status(400).json({
+        success: false,
+        message: error.message,
+      });
+      return;
+    }
+
+    res.status(500).json({
+      success: false,
+      message: 'Unable to update batch',
+    });
   }
 };
 
@@ -130,79 +259,342 @@ export const deleteBatch = async (req: AuthRequest, res: Response): Promise<void
 };
 
 // ─── Add Student to Batch ─────────────────────────────────────────────────────
-export const addStudentToBatch = async (req: AuthRequest, res: Response): Promise<void> => {
+export const addStudentToBatch = async (
+  req: AuthRequest,
+  res: Response
+): Promise<void> => {
+
+  const { id } = req.params;
+  const { studentId } = req.body;
+
+  if (
+    !mongoose.isValidObjectId(id) ||
+    !mongoose.isValidObjectId(studentId)
+  ) {
+    res.status(400).json({
+      success: false,
+      message: 'Invalid batch or student ID',
+    });
+    return;
+  }
+
+  const session = await mongoose.startSession();
+
   try {
-    const { id } = req.params; // batchId
-    const { studentId } = req.body;
 
-    if (!studentId) {
-      res.status(400).json({ success: false, message: 'studentId is required' });
-      return;
-    }
+    await session.withTransaction(async () => {
 
-    const batch = await Batch.findById(id);
-    if (!batch) {
-      res.status(404).json({ success: false, message: 'Batch not found' });
-      return;
-    }
+      const batch = await Batch.findById(id)
+        .session(session);
 
-    const student = await User.findById(studentId);
-    if (!student || student.role !== 'student') {
-      res.status(404).json({ success: false, message: 'Student not found' });
-      return;
-    }
+      if (!batch) {
+        throw new Error('BATCH_NOT_FOUND');
+      }
 
-    // Check if already in this batch
-    const alreadyIn = batch.students.some(s => s.toString() === studentId);
-    if (alreadyIn) {
-      res.status(409).json({ success: false, message: 'Student already in this batch' });
-      return;
-    }
+      if (!batch.isActive) {
+        throw new Error('BATCH_INACTIVE');
+      }
 
-    // Add student to batch
-    batch.students.push(student._id as mongoose.Types.ObjectId);
-    await batch.save();
+      const student = await User.findOne({
+        _id: studentId,
+        role: 'student',
+        isActive: true,
+      }).session(session);
 
-    // Update student's enrolledCourse to this batch's course
-    await User.findByIdAndUpdate(studentId, { enrolledCourse: batch.course });
+      if (!student) {
+        throw new Error('STUDENT_NOT_FOUND');
+      }
+
+      const alreadyInBatch = batch.students.some(
+        id => String(id) === String(studentId)
+      );
+
+      if (alreadyInBatch) {
+        throw new Error('ALREADY_ENROLLED');
+      }
+
+      const now = new Date();
+
+      await Batch.updateOne(
+        { _id: batch._id },
+        {
+          $addToSet: {
+            students: student._id,
+          },
+        },
+        { session }
+      );
+
+      await BatchEnrollment.updateOne(
+        {
+          student: student._id,
+          batch: batch._id,
+          isActive: true,
+        },
+        {
+          $setOnInsert: {
+            student: student._id,
+            batch: batch._id,
+            joinedAt: now,
+            isActive: true,
+            source: 'system',
+            addedBy: req.user!.id,
+          },
+        },
+        {
+          upsert: true,
+          session,
+          runValidators: true,
+        }
+      );
+
+      await User.findByIdAndUpdate(
+        studentId,
+        {
+          $set: {
+            enrolledCourse: batch.course,
+          },
+        },
+        { session }
+      );
+
+    });
 
     const populated = await Batch.findById(id)
       .populate('course', 'title description')
       .populate('students', 'name username isActive');
 
-    res.json({ success: true, batch: populated });
-  } catch (err) {
-    res.status(500).json({ success: false, message: 'Server error', error: err });
+    res.json({
+      success: true,
+      message: 'Student enrolled successfully',
+      batch: populated,
+    });
+
+  } catch (error) {
+
+    const message =
+      error instanceof Error ? error.message : '';
+
+    const dbError = error as { code?: number };
+
+    if (
+      message === 'BATCH_NOT_FOUND' ||
+      message === 'STUDENT_NOT_FOUND'
+    ) {
+      res.status(404).json({
+        success: false,
+        message:
+          message === 'BATCH_NOT_FOUND'
+            ? 'Batch not found'
+            : 'Active student not found',
+      });
+      return;
+    }
+
+    if (
+      message === 'ALREADY_ENROLLED' ||
+      dbError.code === 11000
+    ) {
+      res.status(409).json({
+        success: false,
+        message: 'Student already enrolled',
+      });
+      return;
+    }
+
+    if (message === 'BATCH_INACTIVE') {
+      res.status(409).json({
+        success: false,
+        message: 'Batch is inactive',
+      });
+      return;
+    }
+
+    console.error('Student enrollment error:', error);
+
+    res.status(500).json({
+      success: false,
+      message: 'Unable to enroll student',
+    });
+
+  } finally {
+
+    await session.endSession();
+
   }
 };
 
 // ─── Remove Student from Batch ────────────────────────────────────────────────
-export const removeStudentFromBatch = async (req: AuthRequest, res: Response): Promise<void> => {
+export const removeStudentFromBatch = async (
+  req: AuthRequest,
+  res: Response
+): Promise<void> => {
+
+  const { id, studentId } = req.params;
+
+  if (
+    !mongoose.isValidObjectId(id) ||
+    !mongoose.isValidObjectId(studentId)
+  ) {
+    res.status(400).json({
+      success: false,
+      message: 'Invalid batch or student ID',
+    });
+    return;
+  }
+
+  const session = await mongoose.startSession();
+
   try {
-    const { id, studentId } = req.params;
 
-    const batch = await Batch.findById(id);
-    if (!batch) {
-      res.status(404).json({ success: false, message: 'Batch not found' });
-      return;
-    }
+    await session.withTransaction(async () => {
 
-    batch.students = batch.students.filter(s => s.toString() !== studentId) as typeof batch.students;
-    await batch.save();
+      const batch = await Batch.findById(id)
+        .session(session);
 
-    // Clear enrolledCourse if student is not in any other batch
-    const otherBatch = await Batch.findOne({ students: studentId, _id: { $ne: id } });
-    if (!otherBatch) {
-      await User.findByIdAndUpdate(studentId, { $unset: { enrolledCourse: 1 } });
-    }
+      if (!batch) {
+        throw new Error('BATCH_NOT_FOUND');
+      }
+
+      const isEnrolled = batch.students.some(
+        id => String(id) === String(studentId)
+      );
+
+      if (!isEnrolled) {
+        return;
+      }
+
+      const now = new Date();
+
+      const enrollment =
+        await BatchEnrollment.findOne({
+          student: studentId,
+          batch: batch._id,
+          isActive: true,
+        }).session(session);
+
+      if (enrollment) {
+
+        await BatchEnrollment.updateOne(
+          {
+            _id: enrollment._id,
+            isActive: true,
+          },
+          {
+            $set: {
+              isActive: false,
+              leftAt: now,
+              removedBy: req.user!.id,
+            },
+          },
+          { session }
+        );
+
+      } else {
+
+        // Historical joining date is unknown.
+        // Do not invent an enrollment date.
+
+        await BatchEnrollment.create(
+          [
+            {
+              student: studentId,
+              batch: batch._id,
+              isActive: false,
+              leftAt: now,
+              source: 'migration',
+              removedBy: req.user!.id,
+            },
+          ],
+          { session }
+        );
+
+      }
+
+      await Batch.updateOne(
+        { _id: batch._id },
+        {
+          $pull: {
+            students: studentId,
+          },
+        },
+        { session }
+      );
+
+      const otherBatch = await Batch.findOne({
+        students: studentId,
+        _id: { $ne: batch._id },
+        isActive: true,
+      })
+        .sort({ startDate: -1 })
+        .session(session);
+
+      if (otherBatch) {
+
+        await User.findByIdAndUpdate(
+          studentId,
+          {
+            $set: {
+              enrolledCourse: otherBatch.course,
+            },
+          },
+          { session }
+        );
+
+      } else {
+
+        await User.findByIdAndUpdate(
+          studentId,
+          {
+            $unset: {
+              enrolledCourse: 1,
+            },
+          },
+          { session }
+        );
+
+      }
+
+      // Never delete Attendance or LectureProgress.
+      // Historical learning records remain preserved.
+
+    });
 
     const populated = await Batch.findById(id)
       .populate('course', 'title description')
       .populate('students', 'name username isActive');
 
-    res.json({ success: true, batch: populated });
-  } catch (err) {
-    res.status(500).json({ success: false, message: 'Server error', error: err });
+    res.json({
+      success: true,
+      message:
+        'Student removed. Historical attendance preserved.',
+      batch: populated,
+    });
+
+  } catch (error) {
+
+    if (
+      error instanceof Error &&
+      error.message === 'BATCH_NOT_FOUND'
+    ) {
+      res.status(404).json({
+        success: false,
+        message: 'Batch not found',
+      });
+      return;
+    }
+
+    console.error('Student removal error:', error);
+
+    res.status(500).json({
+      success: false,
+      message: 'Unable to remove student',
+    });
+
+  } finally {
+
+    await session.endSession();
+
   }
 };
 
