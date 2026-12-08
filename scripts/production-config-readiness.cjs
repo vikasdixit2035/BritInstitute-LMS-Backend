@@ -1,10 +1,13 @@
 'use strict';
 
-const { config, validateRuntimeConfig } = require('../dist/config/env');
+const { config, hasZoomApiCredentials, validateRuntimeConfig } = require('../dist/config/env');
 
 try {
   if (config.nodeEnv !== 'production') throw new Error('Run with NODE_ENV=production.');
   validateRuntimeConfig();
+  if (!hasZoomApiCredentials() || !config.zoom.webhookSecretToken) {
+    throw new Error('Production Zoom API and webhook configuration is required');
+  }
   if (!/^mongodb(?:\+srv)?:\/\//i.test(config.mongoUri)) throw new Error('MONGO_URI must use a MongoDB connection scheme.');
   console.log(JSON.stringify({
     requiredConfigurationValid: true,

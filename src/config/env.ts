@@ -20,16 +20,15 @@ export const config = {
   },
 };
 
+export const hasZoomApiCredentials = (): boolean =>
+  Boolean(config.zoom.accountId && config.zoom.clientId && config.zoom.clientSecret);
+
 export const validateRuntimeConfig = (): void => {
   if (!config.mongoUri) throw new Error('MONGO_URI is required');
   if (config.jwtSecret.length < 32 || /^(.)\1+$/.test(config.jwtSecret)) {
     throw new Error('JWT_SECRET must contain at least 32 characters and be generated securely');
   }
   if (config.nodeEnv === 'production') {
-    const { accountId, clientId, clientSecret, webhookSecretToken } = config.zoom;
-    if ([accountId, clientId, clientSecret, webhookSecretToken].some(value => !value.trim())) {
-      throw new Error('Production Zoom API and webhook configuration is required');
-    }
     let frontend: URL | undefined;
     try { if (process.env.FRONTEND_URL) frontend = new URL(config.frontendUrl); } catch { /* handled below */ }
     if (!frontend || frontend.protocol !== 'https:' || frontend.username || frontend.password ||

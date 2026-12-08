@@ -1,6 +1,7 @@
 
 import cron from 'node-cron';
 
+import { hasZoomApiCredentials } from '../config/env';
 import { LiveClass } from '../models/LiveClass.model';
 
 import {
@@ -55,6 +56,8 @@ export const startAttendanceJob = (): void => {
 
         }
       }
+
+      if (!hasZoomApiCredentials()) return;
 
       // Automatic Zoom attendance recovery
       try {

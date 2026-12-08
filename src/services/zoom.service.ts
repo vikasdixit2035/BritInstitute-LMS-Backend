@@ -1,4 +1,4 @@
-import { config } from '../config/env';
+import { config, hasZoomApiCredentials } from '../config/env';
 import { isVideoStreamResponse } from './recordingPlayback.service';
 import { formatUkMeetingRange, getUkZoomDateTimeValue, UK_TIME_ZONE } from '../utils/ukTime';
 
@@ -92,7 +92,7 @@ const getZoomErrorMessage = async (response: Response, fallback: string): Promis
 };
 
 const ensureZoomConfig = (): void => {
-  if (!config.zoom.accountId || !config.zoom.clientId || !config.zoom.clientSecret) {
+  if (!hasZoomApiCredentials()) {
     throw new ZoomApiError(
       'Zoom API credentials are not configured on the backend server. Add ZOOM_ACCOUNT_ID, ZOOM_CLIENT_ID, and ZOOM_CLIENT_SECRET in production.',
       500

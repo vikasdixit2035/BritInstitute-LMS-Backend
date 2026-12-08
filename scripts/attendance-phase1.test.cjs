@@ -288,9 +288,9 @@ test('baseline collects duplicate, orphan, and legacy counts using read-only ope
   assert.equal(result.legacyOrUnlabeledAttendance, 2);
 });
 
-test('runtime startup requires explicit database, strong JWT, and production Zoom configuration', t => {
+test('runtime startup requires explicit database and strong JWT configuration', t => {
   const { config, validateRuntimeConfig } = require('../dist/config/env');
-  const original = { ...config, zoom: { ...config.zoom } };
+  const original = { ...config };
   t.after(() => Object.assign(config, original));
   config.nodeEnv = 'test';
   config.mongoUri = '';
@@ -300,9 +300,36 @@ test('runtime startup requires explicit database, strong JWT, and production Zoo
   assert.throws(validateRuntimeConfig, /JWT_SECRET/);
   config.jwtSecret = require('node:crypto').randomBytes(32).toString('hex');
   assert.doesNotThrow(validateRuntimeConfig);
-  config.nodeEnv = 'production';
-  config.zoom.webhookSecretToken = '';
-  assert.throws(validateRuntimeConfig, /Zoom API and webhook configuration/);
+});
+
+test('attendance scheduler skips Zoom sync without API credentials and still expires classes', async t => {
+  const cron = require('node-cron');
+  const { config } = require('../dist/config/env');
+  const { startAttendanceJob } = require('../dist/jobs/attendance.job');
+  const liveClasses = require('../dist/controllers/liveClass.controller');
+  const zoomAttendance = require('../dist/services/zoomAttendanceSync.service');
+  const zoomRecordings = require('../dist/services/recordedLectureSync.service');
+  const originalZoom = config.zoom;
+  t.after(() => { config.zoom = originalZoom; });
+  config.zoom = { ...originalZoom, clientSecret: '', webhookSecretToken: '' };
+
+  const schedule = t.mock.method(cron, 'schedule', () => {});
+  t.mock.method(LiveClass, 'find', () => ({ select: async () => [makeClass({})] }));
+  const expire = t.mock.method(liveClasses, 'autoMarkAbsent', async () => {});
+  const syncAttendance = t.mock.method(zoomAttendance, 'syncPendingZoomAttendance', async () => ({ checked: 0 }));
+  const syncRecordings = t.mock.method(zoomRecordings, 'syncPendingZoomRecordings', async () => ({ checked: 0 }));
+
+  startAttendanceJob();
+  const run = schedule.mock.calls[0].arguments[1];
+  await run();
+  assert.equal(expire.mock.callCount(), 1);
+  assert.equal(syncAttendance.mock.callCount(), 0);
+  assert.equal(syncRecordings.mock.callCount(), 0);
+
+  config.zoom.clientSecret = originalZoom.clientSecret;
+  await run();
+  assert.equal(syncAttendance.mock.callCount(), 1);
+  assert.equal(syncRecordings.mock.callCount(), 1);
 });
 
 test('ordinary meetings keep registration off when class-only registration is enabled', async t => {
@@ -362,7 +389,7 @@ test('Zoom registration contender uses the winning personal link without a secon
   }), 'https://example.test/winner');
 });
 
-test('production configuration rejects development browser origins', t => {
+test('production starts without Zoom settings and still requires an HTTPS browser origin', t => {
   const { config, validateRuntimeConfig } = require('../dist/config/env');
   const previous = { ...config };
   const previousOrigin = process.env.FRONTEND_URL;
@@ -374,7 +401,7 @@ test('production configuration rejects development browser origins', t => {
   Object.assign(config, {
     nodeEnv: 'production', mongoUri: 'mongodb://127.0.0.1:1/fixture',
     jwtSecret: 'local-test-secret-length-requirement-only',
-    zoom: { accountId: 'test', clientId: 'test', clientSecret: 'test', webhookSecretToken: 'test' },
+    zoom: { accountId: '', clientId: '', clientSecret: '', webhookSecretToken: '' },
   });
   for (const origin of ['http://localhost:5173', 'https://127.0.0.1', 'https://lms.example.test/path']) {
     config.frontendUrl = process.env.FRONTEND_URL = origin;
