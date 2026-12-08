@@ -22,6 +22,8 @@ import placementDriveRoutes from './routes/placementDriveRoutes';
 import chatbotRoutes from './routes/chatbot.routes';
 import { startAttendanceJob } from './jobs/attendance.job';
 import { startBookingEmailJob } from './jobs/bookingEmail.job';
+import { startClassFeedbackJob } from './jobs/classFeedback.job';
+import classFeedbackRoutes from './routes/classFeedback.routes';
 
 export const app: Application = express();
 
@@ -69,6 +71,7 @@ app.use('/api/study-materials', studyMaterialRoutes);
 app.use('/api/projects', projectRoutes);
 app.use('/api/placement-drive', placementDriveRoutes);
 app.use('/api/chatbot', chatbotRoutes);
+app.use('/api/class-feedback', classFeedbackRoutes);
 
 // ─── 404 ──────────────────────────────────────────────────────────────────────
 app.use((_req: Request, res: Response) => {
@@ -80,6 +83,7 @@ const start = async (): Promise<void> => {
   await connectDB();
   startAttendanceJob();
   startBookingEmailJob();
+  startClassFeedbackJob();
   app.listen(config.port, () => {
     console.log(`🚀 Server running on http://localhost:${config.port}`);
     console.log(`🌍 Environment: ${config.nodeEnv}`);
