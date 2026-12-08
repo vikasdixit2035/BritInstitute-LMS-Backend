@@ -58,6 +58,7 @@ interface ZoomUserListResponse {
 }
 
 interface ZoomMeetingInput {
+  requireRegistration?: boolean;
   topic: string;
   startTime: Date;
   duration: number;
@@ -110,6 +111,7 @@ const getAccessToken = async (): Promise<string> => {
   const tokenUrl = `https://zoom.us/oauth/token?grant_type=account_credentials&account_id=${encodeURIComponent(config.zoom.accountId)}`;
   const response = await fetch(tokenUrl, {
     method: 'POST',
+    signal: AbortSignal.timeout(12000),
     headers: {
       Authorization: `Basic ${credentials}`,
     },
@@ -139,7 +141,7 @@ const getAuthorizedZoomHeaders = async (extraHeaders?: Record<string, string>): 
 
 const encodeZoomMeetingIdentifier = (meetingId: string): string => {
   const encoded = encodeURIComponent(meetingId);
-  return /[/?#]/.test(meetingId) ? encodeURIComponent(encoded) : encoded;
+  return (meetingId.startsWith('/') || meetingId.includes('//')) ? encodeURIComponent(encoded) : encoded;
 };
 
 const normalizeZoomUrl = (value?: string): string => {
@@ -750,7 +752,7 @@ const findZoomRecordingFromPage = async (
 const getZoomMeetingAgenda = (startTime: Date, duration: number): string =>
   `UK/London time: ${formatUkMeetingRange(startTime, duration)}`;
 
-export const createZoomMeeting = async ({ topic, startTime, duration }: ZoomMeetingInput): Promise<ZoomMeetingResponse> => {
+export const createZoomMeeting = async ({ topic, startTime, duration, requireRegistration = false }: ZoomMeetingInput): Promise<ZoomMeetingResponse> => {
   const response = await fetch('https://api.zoom.us/v2/users/me/meetings', {
     method: 'POST',
     headers: {
@@ -767,7 +769,7 @@ export const createZoomMeeting = async ({ topic, startTime, duration }: ZoomMeet
       settings: {
         join_before_host: false,
         waiting_room: true,
-        approval_type: 2,
+        approval_type: requireRegistration ? 0 : 2,
         registration_type: 1,
         audio: 'both',
         auto_recording: 'cloud',
@@ -999,9 +1001,9 @@ export const fetchZoomTextFile = async (downloadUrl: string): Promise<string> =>
   return response.text();
 };
 
-export const fetchZoomRecordingFile = async (downloadUrl: string, range?: string): Promise<Response> => {
+export const fetchZoomRecordingFile = async (downloadUrl: string, range?: string, signal?: AbortSignal): Promise<Response> => {
   const headers = await getAuthorizedZoomHeaders(range ? { Range: range } : undefined);
-  const response = await fetch(downloadUrl, { headers });
+  const response = await fetch(downloadUrl, { headers, signal });
 
   if (!response.ok && response.status !== 206) {
     const message = await getZoomErrorMessage(response, 'Unable to stream Zoom recording.');
@@ -1188,6 +1190,7 @@ export const getZoomPastParticipants = async (
 
     const response = await fetch(url, {
       method: 'GET',
+      signal: AbortSignal.timeout(12000),
       headers: await getAuthorizedZoomHeaders(),
     });
 
@@ -1202,7 +1205,11 @@ export const getZoomPastParticipants = async (
     }
 
     const page = (await response.json()) as ZoomParticipantPage;
-    participants.push(...(page.participants ?? []));
+    if (!Array.isArray(page.participants) ||
+        (page.next_page_token !== undefined && typeof page.next_page_token !== 'string')) {
+      throw new ZoomApiError('Invalid Zoom participant page', 502);
+    }
+    participants.push(...page.participants);
     nextPageToken = page.next_page_token ?? '';
 
     if (nextPageToken && seenTokens.has(nextPageToken)) {
@@ -1241,6 +1248,7 @@ export const registerZoomMeetingStudent = async ({
     `https://api.zoom.us/v2/meetings/${encodeZoomMeetingIdentifier(meetingId)}/registrants`,
     {
       method: 'POST',
+      signal: AbortSignal.timeout(12000),
       headers: await getAuthorizedZoomHeaders({
         'Content-Type': 'application/json',
       }),
@@ -1275,4 +1283,19 @@ export const registerZoomMeetingStudent = async ({
     registrant_id: data.registrant_id,
     join_url: data.join_url,
   };
+};
+export interface ZoomPastOccurrence {
+  uuid: string;
+  start_time: string;
+}
+
+export const listZoomPastOccurrences = async (meetingId: string): Promise<ZoomPastOccurrence[]> => {
+  const response = await fetch(
+    `https://api.zoom.us/v2/past_meetings/${encodeZoomMeetingIdentifier(meetingId)}/instances`,
+    { headers: await getAuthorizedZoomHeaders(), signal: AbortSignal.timeout(12000) }
+  );
+  if (!response.ok) throw new ZoomApiError('Unable to list Zoom meeting occurrences', response.status);
+  const data = await response.json() as { meetings?: ZoomPastOccurrence[] };
+  if (!Array.isArray(data.meetings)) throw new ZoomApiError('Invalid Zoom occurrence response', 502);
+  return data.meetings;
 };

@@ -1,8 +1,10 @@
+import { matchZoomOccurrence, occurrenceMatchesClass } from './zoomOccurrence.service';
 import { ILiveClass } from '../models/LiveClass.model';
 import { RecordedLecture } from '../models/RecordedLecture.model';
 import { LiveClass } from '../models/LiveClass.model';
 import {
   getZoomMeetingRecordings,
+  listZoomPastOccurrences,
   ZoomApiError,
   ZoomRecordingFile,
   ZoomRecordingsResponse,
@@ -36,6 +38,8 @@ export const syncRecordedLectureForLiveClass = async (liveClass: ILiveClass): Pr
   const title = `${liveClass.classNumber} - ${liveClass.topic}`;
   const existing = await RecordedLecture.findOne({ liveClass: liveClass._id });
 
+  if (existing?.archivedAt) return;
+
   if (existing?.recordingSource === 'manual') {
     existing.batch = liveClass.batch;
     existing.order = new Date(liveClass.scheduledAt).getTime();
@@ -53,7 +57,8 @@ export const syncRecordedLectureForLiveClass = async (liveClass: ILiveClass): Pr
   }
 
   await RecordedLecture.findOneAndUpdate(
-    { liveClass: liveClass._id },
+    existing ? { _id: existing._id, updatedAt: existing.updatedAt, archivedAt: { $exists: false } }
+      : { liveClass: liveClass._id, archivedAt: { $exists: false }, recordingSource: { $ne: 'manual' } },
     {
       batch: liveClass.batch,
       liveClass: liveClass._id,
@@ -66,7 +71,7 @@ export const syncRecordedLectureForLiveClass = async (liveClass: ILiveClass): Pr
       order: new Date(liveClass.scheduledAt).getTime(),
       uploadedBy: liveClass.createdBy,
     },
-    { upsert: true, new: true, setDefaultsOnInsert: true }
+    { upsert: !existing, new: true, setDefaultsOnInsert: true }
   );
 };
 
@@ -75,40 +80,46 @@ export const syncZoomRecordingForLiveClass = async (
   recordingPayload?: ZoomRecordingsResponse
 ): Promise<boolean> => {
   const existing = await RecordedLecture.findOne({ liveClass: liveClass._id });
-  if (existing?.recordingSource === 'manual' && existing.videoType !== 'zoom') return false;
+  if (existing?.archivedAt || (existing?.recordingSource === 'manual' && existing.videoType !== 'zoom')) return false;
 
-  const identifiers = [
-    liveClass.zoomMeetingUuid,
-    liveClass.zoomMeetingId,
-  ].filter((identifier): identifier is string => Boolean(identifier));
-
+  let occurrenceUuid = liveClass.zoomMeetingUuid;
   let recording = recordingPayload;
-  let lastError: unknown;
+  if (!recording && occurrenceUuid) {
+    try {
+      recording = await getZoomMeetingRecordings(occurrenceUuid);
+    } catch (error) {
+      if (!(error instanceof ZoomApiError) || error.status !== 404 || liveClass.zoomOccurrenceVerifiedAt) throw error;
+    }
+  }
 
-  if (!recording) {
-    for (const identifier of identifiers) {
-      try {
-        recording = await getZoomMeetingRecordings(identifier);
-        break;
-      } catch (err) {
-        lastError = err;
-        if (err instanceof ZoomApiError && err.status === 404) continue;
-        throw err;
+  if (!recording && !liveClass.zoomOccurrenceVerifiedAt && liveClass.zoomMeetingId) {
+    const occurrence = matchZoomOccurrence(liveClass, await listZoomPastOccurrences(liveClass.zoomMeetingId));
+    if (occurrence) {
+      const related = await LiveClass.find({ zoomMeetingId: liveClass.zoomMeetingId });
+      const matching = related.filter(candidate => occurrenceMatchesClass(candidate, occurrence.start_time));
+      if (matching.length === 1 && String(matching[0]._id) === String(liveClass._id)) {
+        occurrenceUuid = occurrence.uuid;
+        recording = await getZoomMeetingRecordings(occurrenceUuid);
       }
     }
   }
 
-  if (!recording) {
-    if (lastError) throw lastError;
-    await syncRecordedLectureForLiveClass(liveClass);
-    return false;
-  }
+  if (!recording || !occurrenceUuid) return false;
+  if (await LiveClass.exists({ _id: { $ne: liveClass._id }, zoomMeetingUuid: occurrenceUuid })) return false;
+  if ((recording.uuid && recording.uuid !== occurrenceUuid) ||
+      (recording.id && liveClass.zoomMeetingId && String(recording.id) !== liveClass.zoomMeetingId)) return false;
+
+  // A manual replacement or archive that happened while Zoom was being queried takes priority.
+  const writable = existing ? {
+    _id: existing._id, updatedAt: existing.updatedAt, archivedAt: { $exists: false },
+  } : { liveClass: liveClass._id, archivedAt: { $exists: false }, recordingSource: { $ne: 'manual' } };
 
   const bestFile = pickBestRecordingFile(recording);
 
+  if (!bestFile && existing?.recordingStatus === 'available') return false;
   if (!bestFile) {
     await RecordedLecture.findOneAndUpdate(
-      { liveClass: liveClass._id },
+      writable,
       {
         batch: liveClass.batch,
         liveClass: liveClass._id,
@@ -125,14 +136,14 @@ export const syncZoomRecordingForLiveClass = async (
         order: new Date(liveClass.scheduledAt).getTime(),
         uploadedBy: liveClass.createdBy,
       },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
+      { upsert: !existing, new: true, setDefaultsOnInsert: true }
     );
     return false;
   }
 
   const title = `${liveClass.classNumber} - ${liveClass.topic}`;
-  await RecordedLecture.findOneAndUpdate(
-    { liveClass: liveClass._id },
+  const saved = await RecordedLecture.findOneAndUpdate(
+    writable,
     {
       batch: liveClass.batch,
       liveClass: liveClass._id,
@@ -152,15 +163,16 @@ export const syncZoomRecordingForLiveClass = async (
       order: new Date(liveClass.scheduledAt).getTime(),
       uploadedBy: liveClass.createdBy,
     },
-    { upsert: true, new: true, setDefaultsOnInsert: true }
+    { upsert: !existing, new: true, setDefaultsOnInsert: true }
   );
 
-  return true;
+  return Boolean(saved);
 };
 
 export const syncPendingZoomRecordings = async (): Promise<{ checked: number; imported: number }> => {
   const pendingLectures = await RecordedLecture.find({
     liveClass: { $exists: true },
+    archivedAt: { $exists: false },
     $or: [
       { recordingSource: 'zoom', recordingStatus: 'pending' },
       { recordingStatus: { $exists: false } },
@@ -193,8 +205,4 @@ export const syncPendingZoomRecordings = async (): Promise<{ checked: number; im
   }
 
   return { checked: liveClasses.length, imported };
-};
-
-export const deleteRecordedLectureForLiveClass = async (liveClassId: string): Promise<void> => {
-  await RecordedLecture.deleteOne({ liveClass: liveClassId });
 };

@@ -16,7 +16,10 @@
     "start": "node dist/app.js",
     "seed": "ts-node src/seed.ts",
     "seed:projects": "ts-node src/scripts/seedProjects.ts",
-    "seed:capstones": "ts-node src/scripts/seedCapstoneProjects.ts"
+    "seed:capstones": "ts-node src/scripts/seedCapstoneProjects.ts",
+    "test:recorded-attendance": "npm run build && node scripts/recorded-attendance-phase2.test.cjs && node scripts/recording-duration.test.cjs",
+    "test:attendance-unified": "npm run build && node scripts/attendance-phase3.test.cjs",
+    "test:attendance": "npm run build && node scripts/attendance-phase1.test.cjs"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

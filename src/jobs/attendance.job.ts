@@ -31,6 +31,7 @@ export const startAttendanceJob = (): void => {
 
       const classes = await LiveClass.find({
         status: 'scheduled',
+        archivedAt: { $exists: false },
       }).select('_id scheduledAt duration');
 
       for (const cls of classes) {

@@ -5,6 +5,7 @@ export interface IZoomIdentity extends Document {
   student: mongoose.Types.ObjectId;
   batch: mongoose.Types.ObjectId;
   zoomName: string;
+  normalizedEmail?: string;
   normalizedName: string;
   isVerified: boolean;
   verifiedBy?: mongoose.Types.ObjectId;
@@ -33,6 +34,7 @@ const zoomIdentitySchema = new Schema<IZoomIdentity>(
       trim: true,
     },
 
+    normalizedEmail: { type: String, trim: true, lowercase: true },
     normalizedName: {
       type: String,
       required: true,

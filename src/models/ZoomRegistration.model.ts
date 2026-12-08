@@ -5,6 +5,9 @@ export interface IZoomRegistration extends Document {
   student: mongoose.Types.ObjectId;
   zoomMeetingId: string;
   zoomRegistrantId: string;
+  joinUrl?: string;
+  registrationLeaseUntil?: Date;
+  registrationToken?: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -26,6 +29,9 @@ const zoomRegistrationSchema = new Schema<IZoomRegistration>(
       required: true,
       trim: true,
     },
+    joinUrl: { type: String, select: false },
+    registrationLeaseUntil: Date,
+    registrationToken: { type: String, select: false },
     zoomRegistrantId: {
       type: String,
       required: true,

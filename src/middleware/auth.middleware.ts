@@ -46,8 +46,8 @@ export const protect = async (req: AuthRequest, res: Response, next: NextFunctio
 
     req.user = {
       id: decoded.id,
-      role: decoded.role,
-      username: decoded.username,
+      role: user.role,
+      username: user.username,
       sessionId: decoded.sessionId,
     };
     next();

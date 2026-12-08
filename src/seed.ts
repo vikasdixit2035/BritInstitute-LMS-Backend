@@ -7,12 +7,6 @@ import { User } from './models/User.model';
 
 dotenv.config();
 
-// const MONGO_URI = process.env.MONGO_URI || 'mongodb://localhost:27017/britInstiuteLMS';
-// const MONGO_URI = config.mongoUri;
-
-const MONGO_URI = process.env.MONGO_URI || "mongodb+srv://sandeep_db_user:Edtech%404545@cluster0.el7dlkr.mongodb.net/?retryWrites=true&w=majority";
-
-
 const PROGRAM_TITLE = 'Data Analyst and Applied GenAI Certification Program';
 const PROGRAM_DESCRIPTION =
   'A 6-month weekend certification program with 26 weeks, 52 Saturday/Sunday classes, and 104 guided learning hours. Students progress from Excel, Power BI, SQL, Python, AI-assisted analytics, statistics, and machine learning into a job-ready portfolio.';
@@ -124,7 +118,8 @@ const getCourseOwnerId = async () => {
 };
 
 async function seed() {
-  await mongoose.connect(MONGO_URI);
+  if (!config.mongoUri) throw new Error('MONGO_URI is required');
+  await mongoose.connect(config.mongoUri);
   console.log('Connected to MongoDB');
 
   const ownerId = await getCourseOwnerId();

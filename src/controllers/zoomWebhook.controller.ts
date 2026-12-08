@@ -3,6 +3,7 @@ import { Request, Response } from 'express';
 
 import { config } from '../config/env';
 
+import { reconcileZoomOccurrence } from '../services/zoomOccurrence.service';
 import { LiveClass } from '../models/LiveClass.model';
 import { Booking } from '../models/Booking.model';
 
@@ -28,7 +29,7 @@ interface ZoomWebhookBody {
 
   payload?: {
     plainToken?: string;
-    object?: ZoomRecordingsResponse;
+    object?: ZoomRecordingsResponse & { start_time?: string; end_time?: string };
   };
 }
 
@@ -269,64 +270,11 @@ export const handleZoomWebhook = async (
       // -----------------------------------
 
       if (meetingId && meetingUuid) {
-        const now = new Date();
-
-        const candidates = await LiveClass.find({
-          zoomMeetingId: meetingId,
-          status: 'live',
-          scheduledAt: { $lte: now },
-          startedAt: { $exists: true, $ne: null },
-          $or: [
-            { zoomMeetingUuid: meetingUuid },
-            { zoomMeetingUuid: { $exists: false } },
-            { zoomMeetingUuid: null },
-            { zoomMeetingUuid: '' },
-          ],
-        }).limit(2);
-
-        if (candidates.length === 1) {
-          const cls = candidates[0];
-
-          await LiveClass.updateOne(
-            {
-              _id: cls._id,
-              status: 'live',
-              zoomMeetingId: meetingId,
-              startedAt: cls.startedAt,
-              $or: [
-                { zoomMeetingUuid: meetingUuid },
-                { zoomMeetingUuid: { $exists: false } },
-                { zoomMeetingUuid: null },
-                { zoomMeetingUuid: '' },
-              ],
-            },
-            {
-              $set: {
-                status: 'ended',
-                endedAt: now,
-                zoomMeetingUuid: meetingUuid,
-                zoomAttendanceSyncStatus: 'pending',
-              },
-            },
-            { runValidators: true }
-          );
-
-          console.log(
-            `[Zoom] Class completion processed: ${cls.classNumber}`
-          );
-        } else if (candidates.length > 1) {
-          console.warn(
-            `[Zoom] Ambiguous class match: ${meetingId}`
-          );
-        }
-
-        const completedClass = await LiveClass.findOne({
-          zoomMeetingId: meetingId,
-          zoomMeetingUuid: meetingUuid,
-          status: 'ended',
-          startedAt: { $exists: true, $ne: null },
-          endedAt: { $lte: now },
-        });
+        const completedClass = meeting?.start_time
+          ? await reconcileZoomOccurrence(meetingId, {
+              uuid: meetingUuid, start_time: meeting.start_time,
+            }, meeting.end_time)
+          : null;
 
         if (completedClass) {
           void generateClassFeedback(
@@ -363,26 +311,12 @@ export const handleZoomWebhook = async (
         (meetingId || meetingUuid)
       ) {
 
-        const liveClass =
-          await LiveClass.findOne({
-            $or: [
-              ...(meetingId
-                ? [
-                    {
-                      zoomMeetingId: meetingId,
-                    },
-                  ]
-                : []),
-
-              ...(meetingUuid
-                ? [
-                    {
-                      zoomMeetingUuid: meetingUuid,
-                    },
-                  ]
-                : []),
-            ],
-          });
+        const candidates = meetingUuid ? await LiveClass.find({
+          zoomMeetingUuid: meetingUuid,
+          ...(meetingId ? { zoomMeetingId: meetingId } : {}),
+          status: 'ended',
+        }).limit(2) : [];
+        const liveClass = candidates.length === 1 ? candidates[0] : null;
 
         if (liveClass) {
 

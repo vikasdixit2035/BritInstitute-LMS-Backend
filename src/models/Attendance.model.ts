@@ -20,6 +20,13 @@ export interface IAttendance extends Document {
   manuallyMarkedBy?: mongoose.Types.ObjectId;
   manualMarkedAt?: Date;
   manualReason?: string;
+  manualCorrections?: Array<{
+    status: AttendanceStatus;
+    reason: string;
+    markedBy: mongoose.Types.ObjectId;
+    markedAt: Date;
+    previous?: { status: AttendanceStatus; source?: AttendanceSource; markedAt?: Date; reason?: string; markedBy?: mongoose.Types.ObjectId };
+  }>;
 
   markedAt: Date;
   createdAt: Date;
@@ -76,6 +83,16 @@ const attendanceSchema = new Schema<IAttendance>(
       trim: true,
     },
 
+    manualCorrections: {
+      type: [{ _id: false, status: { type: String, enum: ['present', 'absent'] },
+        reason: String, markedBy: { type: Schema.Types.ObjectId, ref: 'User' }, markedAt: Date,
+        previous: {
+          status: String, source: String, markedAt: Date, reason: String,
+          markedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+        } }],
+      select: false,
+      default: undefined,
+    },
     markedAt: {
       type: Date,
       default: Date.now,
@@ -96,6 +113,8 @@ attendanceSchema.index({
   student: 1,
   status: 1,
 });
+
+attendanceSchema.index({ student: 1, updatedAt: -1 });
 
 export const Attendance = mongoose.model<IAttendance>(
   'Attendance',

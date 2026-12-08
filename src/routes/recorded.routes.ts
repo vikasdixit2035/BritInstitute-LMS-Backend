@@ -10,6 +10,7 @@ import {
   deleteLecture,
   updateProgress,
   issueStreamToken,
+  issuePlaybackSession,
   streamLecture,
   syncZoomRecordings
 } from '../controllers/recorded.controller';
@@ -20,6 +21,7 @@ const router = Router();
 router.get('/me', protect, getStudentLectures);
 router.post('/:id/stream-token', protect, issueStreamToken);
 router.get('/:id/stream', streamLecture);
+router.post('/:id/playback-session', protect, issuePlaybackSession);
 router.post('/:id/progress', protect, updateProgress);
 
 // Admin routes

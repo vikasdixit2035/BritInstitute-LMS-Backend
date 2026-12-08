@@ -1,17 +1,17 @@
+import { LectureProgress } from '../models/LectureProgress.model';
 import mongoose from 'mongoose';
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth.middleware';
 import { Batch } from '../models/Batch.model';
 import { User } from '../models/User.model';
 import { Attendance } from '../models/Attendance.model';
-import { LectureProgress } from '../models/LectureProgress.model';
+import { buildStudentAttendanceReport } from '../services/studentAttendanceReport.service';
 import { LiveClass } from '../models/LiveClass.model';
-import { RecordedLecture } from '../models/RecordedLecture.model';
 import { Assignment } from '../models/Assignment.model';
 import { parseUkDateTime } from '../utils/ukTime';
 import { BatchEnrollment } from '../models/BatchEnrollment.model';
 
-const BATCH_DELETE_PIN = '4545';
+import { config } from '../config/env';
 
 // ─── Create Batch ─────────────────────────────────────────────────────────────
 export const createBatch = async (req: AuthRequest, res: Response): Promise<void> => {
@@ -114,6 +114,11 @@ export const updateBatch = async (
         success: false,
         message: 'Batch not found',
       });
+      return;
+    }
+
+    if (existingBatch.archivedAt && updates.isActive === true) {
+      res.status(409).json({ success: false, message: 'Archived batches cannot be reopened' });
       return;
     }
 
@@ -235,24 +240,30 @@ export const updateBatch = async (
 // ─── Delete Batch ─────────────────────────────────────────────────────────────
 export const deleteBatch = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    if (String(req.body?.pin || '').trim() !== BATCH_DELETE_PIN) {
-      res.status(403).json({ success: false, message: 'Invalid batch delete PIN' });
+    if (!config.batchArchivePin || String(req.body?.pin || '').trim() !== config.batchArchivePin) {
+      res.status(403).json({ success: false, message: 'Invalid batch archive PIN' });
       return;
     }
 
-    const batch = await Batch.findByIdAndDelete(req.params.id);
+    const batch = await Batch.findById(req.params.id);
     if (!batch) {
       res.status(404).json({ success: false, message: 'Batch not found' });
       return;
     }
+    if (!batch.archivedAt) {
+      const archivedAt = new Date();
+      await Batch.updateOne({ _id: batch._id, archivedAt: { $exists: false } }, {
+        $set: { isActive: false, archivedAt },
+      });
+    }
     // Clear enrolledCourse for all students in this batch (if not in another batch)
     for (const studentId of batch.students) {
-      const otherBatch = await Batch.findOne({ students: studentId, _id: { $ne: batch._id } });
+      const otherBatch = await Batch.findOne({ students: studentId, _id: { $ne: batch._id }, isActive: true });
       if (!otherBatch) {
         await User.findByIdAndUpdate(studentId, { $unset: { enrolledCourse: 1 } });
       }
     }
-    res.json({ success: true, message: 'Batch deleted' });
+    res.json({ success: true, message: 'Batch archived. Enrollment and attendance history were preserved.' });
   } catch (err) {
     res.status(500).json({ success: false, message: 'Server error', error: err });
   }
@@ -598,10 +609,41 @@ export const removeStudentFromBatch = async (
   }
 };
 
+export const getFormerBatchStudents = async (req: AuthRequest, res: Response): Promise<void> => {
+  const { id } = req.params;
+  if (!mongoose.isValidObjectId(id)) {
+    res.status(400).json({ success: false, message: 'Invalid batch ID' });
+    return;
+  }
+  try {
+    const batch = await Batch.findById(id).select('students').lean();
+    if (!batch) {
+      res.status(404).json({ success: false, message: 'Batch not found' });
+      return;
+    }
+    const evidence = await Promise.all([
+      BatchEnrollment.distinct('student', { batch: id }),
+      Attendance.distinct('student', { batch: id }),
+      LectureProgress.distinct('student', { batch: id }),
+    ]);
+    const current = new Set(batch.students.map(String));
+    const former = [...new Set(evidence.flat().map(String))].filter(student => !current.has(student));
+    const students = await User.find({ _id: { $in: former }, role: 'student' })
+      .select('name username isActive').sort({ name: 1 }).lean();
+    res.set('Cache-Control', 'private, no-store').json({ success: true, students });
+  } catch {
+    res.status(500).json({ success: false, message: 'Unable to load former students' });
+  }
+};
+
 // ─── Get Student Report for a Batch ──────────────────────────────────────────
 export const getStudentBatchReport = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { id, studentId } = req.params; // batchId, studentId
+    const { id, studentId } = req.params;
+    if (!mongoose.isValidObjectId(id) || !mongoose.isValidObjectId(studentId)) {
+      res.status(400).json({ success: false, message: 'Invalid batch or student ID' });
+      return;
+    }
 
     const batch = await Batch.findById(id).populate('course', 'title');
     if (!batch) {
@@ -619,27 +661,24 @@ export const getStudentBatchReport = async (req: AuthRequest, res: Response): Pr
     const attendance = await Attendance.find({ batch: id, student: studentId })
       .populate('liveClass', 'classNumber topic scheduledAt');
 
-    // 2. Fetch Video Progress
-    const lectures = await RecordedLecture.find({ batch: id }).sort({ order: 1 });
-    const progress = await Promise.all(
-      lectures.map(async (lec) => {
-        const p = await LectureProgress.findOne({ lecture: lec._id, student: studentId });
-        return {
-          lectureTitle: lec.title,
-          watchDuration: p ? p.watchDuration : 0,
-          isCompleted: p ? p.isCompleted : false,
-          totalDuration: 600, // Conceptually 10 mins (600s) is the target
-        };
-      })
-    );
+    const report = await buildStudentAttendanceReport(studentId, id);
+    const progress = report.recordings.map(row => ({
+      lectureTitle: row.title, watchDuration: row.watchDuration, verifiedWatchSeconds: row.verifiedWatchSeconds,
+      isCompleted: row.status === 'completed', totalDuration: row.durationSeconds,
+      durationSeconds: row.durationSeconds, uniqueWatchedSeconds: row.uniqueWatchedSeconds,
+      completionPercentage: row.completionPercentage, historicalCompletion: row.historicalCompletion,
+    }));
 
-    res.json({
+    res.set('Cache-Control', 'private, no-store').json({
       success: true,
       report: {
         student: { name: student.name, username: student.username },
         batchName: batch.name,
         courseName: batch.course ? (batch.course as any).title : 'N/A',
         attendance,
+        summary: report.summary,
+        attendanceRevision: report.attendanceRevision,
+        classes: report.classes,
         videoProgress: progress,
       }
     });

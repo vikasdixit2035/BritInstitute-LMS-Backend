@@ -1,14 +1,14 @@
 node_modules/
-.env
 dist/
 build/
 .DS_Store
 uploads/
 .npm-test-cache/
 
-.env
-.env.example
-.env.save
 *.bak
 nodemon
 brit-institute-lms-backend@1.0.0
+
+.env
+.env.*
+!.env.example

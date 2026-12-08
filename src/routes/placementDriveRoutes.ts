@@ -32,7 +32,7 @@ router.get('/mine', protect, getMyPlacementProfile);
 router.post('/mine', protect, upload.single('resume'), saveMyPlacementProfile);
 
 // Stream resume directly from MongoDB (used by both Student & Admin)
-router.get('/resume/:id', downloadPlacementResume);
+router.get('/resume/:id', protect, authorize(['student', 'admin', 'superadmin', 'teacher']), downloadPlacementResume);
 
 // Admin / Teacher endpoints
 router.get('/admin/all', protect, authorize(['admin', 'superadmin', 'teacher']), getAllPlacementProfiles);

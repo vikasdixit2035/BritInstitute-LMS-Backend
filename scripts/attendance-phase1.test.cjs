@@ -1,0 +1,385 @@
+const assert = require('node:assert/strict');
+const { test } = require('node:test');
+
+process.env.ZOOM_ACCOUNT_ID = 'test-account';
+process.env.ZOOM_CLIENT_ID = 'test-client';
+process.env.ZOOM_CLIENT_SECRET = 'test-secret';
+
+const zoom = require('../dist/services/zoom.service');
+const { matchZoomParticipants, syncZoomAttendanceForLiveClass } = require('../dist/services/zoomAttendanceSync.service');
+const { enrollmentCovers, getAttendanceRoster } = require('../dist/services/attendanceRoster.service');
+const { matchZoomOccurrence, reconcileZoomOccurrence } = require('../dist/services/zoomOccurrence.service');
+const { archiveLiveClass } = require('../dist/services/attendanceArchive.service');
+const { getStudentZoomLink } = require('../dist/services/zoomRegistration.service');
+const { updateLiveClass } = require('../dist/controllers/liveClass.controller');
+const { updateManualAttendance } = require('../dist/controllers/manualAttendance.controller');
+const { getZoomAttendanceReview } = require('../dist/controllers/zoomAttendanceReview.controller');
+const { Attendance } = require('../dist/models/Attendance.model');
+const { Batch } = require('../dist/models/Batch.model');
+const { BatchEnrollment } = require('../dist/models/BatchEnrollment.model');
+const { LiveClass } = require('../dist/models/LiveClass.model');
+const { RecordedLecture } = require('../dist/models/RecordedLecture.model');
+const { User } = require('../dist/models/User.model');
+const { ZoomIdentity } = require('../dist/models/ZoomIdentity.model');
+const { ZoomRegistration } = require('../dist/models/ZoomRegistration.model');
+const { collectAttendanceBaseline } = require('./attendance-baseline.cjs');
+
+const select = value => ({ select: () => ({ lean: async () => value }) });
+const lean = value => ({ lean: async () => value });
+const date = value => new Date(value);
+const studentId = '000000000000000000000001';
+const classId = '000000000000000000000002';
+
+const makeClass = overrides => ({
+  _id: classId, batch: 'batch-a', status: 'ended', duration: 60,
+  scheduledAt: date('2025-01-15T13:00:00Z'), startedAt: date('2025-01-15T13:01:00Z'),
+  endedAt: date('2025-01-15T14:00:00Z'), updatedAt: date('2025-01-15T14:01:00Z'),
+  zoomMeetingId: '123456789', zoomMeetingUuid: 'scheduled-uuid', ...overrides,
+});
+
+const response = () => ({
+  statusCode: 200,
+  status(code) { this.statusCode = code; return this; },
+  set() { return this; },
+  json(body) { this.body = body; return this; },
+});
+
+test('class-time roster includes transferred learners and excludes later entrants', async t => {
+  const first = { student: 'moved', joinedAt: date('2024-12-01'), leftAt: date('2025-01-17') };
+  assert.equal(enrollmentCovers(first, date('2025-01-15')), true);
+  assert.equal(enrollmentCovers(first, first.leftAt), false);
+  t.mock.method(Batch, 'findById', () => select({ students: ['late', 'legacy', 'returned'] }));
+  t.mock.method(BatchEnrollment, 'find', () => select([
+    first, { student: 'late', joinedAt: date('2025-02-01') },
+    { student: 'returned', joinedAt: date('2024-12-01'), leftAt: date('2025-01-10') },
+    { student: 'returned', joinedAt: date('2025-01-12'), leftAt: date('2025-01-20') },
+    { student: 'returned', joinedAt: date('2025-02-01') },
+  ]));
+  t.mock.method(Attendance, 'find', () => select([{ student: 'historical-row' }]));
+  t.mock.method(ZoomRegistration, 'find', filter => {
+    assert.equal(filter.zoomMeetingId, '123456789');
+    return select([{ student: 'registered' }]);
+  });
+  assert.deepEqual([...await getAttendanceRoster(makeClass())].sort(),
+    ['historical-row', 'legacy', 'moved', 'registered', 'returned']);
+});
+
+test('trusted identities are deduplicated and conflicting or ambiguous names go to review', () => {
+  const registrations = [{ zoomRegistrantId: 'reg-1', student: 'a' }];
+  const verified = [
+    { zoomName: 'Ada Example', normalizedEmail: 'ada@example.test', student: 'a' },
+    { zoomName: 'Bea Example', normalizedEmail: 'bea@example.test', student: 'b' },
+    { zoomName: 'Verified Guest', student: 'c' },
+  ];
+  const roster = new Set(['a', 'b', 'c']);
+  const emails = new Set(['ada@example.test', 'bea@example.test']);
+  const result = matchZoomParticipants([
+    { registrant_id: 'reg-1', name: 'Guest', duration: 40 },
+    { registrant_id: 'reg-1', name: 'Guest', duration: 5 },
+    { user_email: 'BEA@example.test', duration: 15 },
+    { name: ' Verified  Guest ', duration: 90 },
+    { registrant_id: 'reg-1', user_email: 'bea@example.test', duration: 55 },
+    { name: 'Unverified guest', duration: 9 },
+    { name: 'Ada Example', duration: 0 },
+  ], roster, registrations, verified, emails);
+  assert.deepEqual([...result.present], ['a', 'b', 'c']);
+  assert.deepEqual(result.review.map(entry => entry.reason), ['ambiguous_identity', 'unmatched_identity']);
+
+  const ambiguous = matchZoomParticipants([
+    { name: 'Verified Guest', duration: 9 },
+    { name: 'Verified Guest', duration: 10 },
+  ], roster, registrations, verified, emails);
+  assert.equal(ambiguous.present.size, 0);
+  assert.equal(ambiguous.review[0].reason, 'ambiguous_identity');
+});
+
+test('Zoom occurrence matching refuses two candidate UUIDs and accepts duplicated copies of one', () => {
+  const cls = makeClass();
+  const occurrence = { uuid: 'actual-uuid', start_time: '2025-01-15T13:01:00Z' };
+  assert.equal(matchZoomOccurrence(cls, [occurrence, occurrence]), occurrence);
+  assert.equal(matchZoomOccurrence(cls, [occurrence, { ...occurrence, uuid: 'second' }]), undefined);
+  assert.equal(matchZoomOccurrence(cls, [{ ...occurrence, start_time: '2025-02-01T13:01:00Z' }]), undefined);
+});
+
+test('meeting-ended reconciliation works before and after manual ending, then becomes idempotent', async t => {
+  let cls = makeClass({ status: 'live', endedAt: undefined });
+  t.mock.method(LiveClass, 'find', async () => [cls]);
+  let writes = 0;
+  t.mock.method(LiveClass, 'findOneAndUpdate', async (filter, update) => {
+    writes++;
+    assert.equal(filter.zoomMeetingUuid, 'scheduled-uuid');
+    assert.equal(filter.status, cls.status);
+    cls = { ...cls, ...update.$set };
+    return cls;
+  });
+  const occurrence = { uuid: 'actual-uuid', start_time: '2025-01-15T13:01:00Z' };
+  const end = '2025-01-15T14:00:00Z';
+  assert.equal((await reconcileZoomOccurrence('123456789', occurrence, end)).status, 'ended');
+  assert.equal((await reconcileZoomOccurrence('123456789', occurrence, end)).zoomMeetingUuid, 'actual-uuid');
+  assert.equal(await reconcileZoomOccurrence('123456789', { ...occurrence, uuid: 'other' }, end), null);
+  assert.equal(writes, 1);
+  cls = makeClass();
+  assert.equal((await reconcileZoomOccurrence('123456789', occurrence, end)).zoomMeetingUuid, 'actual-uuid');
+  assert.equal(writes, 2);
+});
+
+test('Zoom report follows every page, encodes occurrence UUIDs, and rejects a failed later page', async t => {
+  let secondPageFails = false;
+  const requested = [];
+  t.mock.method(global, 'fetch', async url => {
+    if (String(url).startsWith('https://zoom.us/oauth/token')) {
+      return Response.json({ access_token: 'mock-only', expires_in: 3600 });
+    }
+    requested.push(String(url));
+    if (String(url).includes('next_page_token=')) {
+      return secondPageFails ? Response.json({}, { status: 429 }) :
+        Response.json({ participants: [{ name: 'second' }], next_page_token: '' });
+    }
+    return Response.json({ participants: [{ name: 'first' }], next_page_token: 'another-page' });
+  });
+  assert.deepEqual((await zoom.getZoomPastParticipants('/abc')).map(row => row.name), ['first', 'second']);
+  assert.match(requested[0], /%252Fabc/);
+  assert.match(requested[1], /next_page_token=another-page/);
+  secondPageFails = true;
+  await assert.rejects(zoom.getZoomPastParticipants('/abc'), error => error.status === 429);
+});
+
+test('worker records failed reports, does not write an absence, and protects manual presence decisions', async t => {
+  const cls = makeClass({ zoomOccurrenceVerifiedAt: date('2025-01-15T14:01:00Z'), zoomAttendanceAttempts: 1 });
+  let leaseClaimed = false;
+  t.mock.method(LiveClass, 'findOneAndUpdate', async (filter, update) => {
+    assert.equal(filter.zoomAttendanceSyncStatus.$ne, 'completed');
+    assert.equal(update.$set.zoomAttendanceSyncStatus, 'syncing');
+    if (leaseClaimed) return null;
+    leaseClaimed = true;
+    return cls;
+  });
+  t.mock.method(LiveClass, 'exists', async filter => Boolean(filter.zoomAttendanceLeaseToken));
+  const states = [];
+  t.mock.method(LiveClass, 'updateOne', async (filter, update) => {
+    assert.ok(filter.zoomAttendanceLeaseToken);
+    states.push(update.$set);
+    return { modifiedCount: 1 };
+  });
+  const writes = [];
+  t.mock.method(Attendance, 'updateOne', async (filter, update) => writes.push({ filter, update }));
+  t.mock.method(zoom, 'getZoomPastParticipants', async () => { throw new zoom.ZoomApiError('fixtures', 429); });
+  assert.deepEqual(await Promise.all([syncZoomAttendanceForLiveClass(classId), syncZoomAttendanceForLiveClass(classId)]), [false, false]);
+  assert.equal(writes.length, 0);
+  assert.equal(states[0].zoomAttendanceSyncStatus, 'failed');
+  assert.equal(states[0].zoomAttendanceFailure, 'zoom_http_429');
+  assert.ok(states[0].zoomAttendanceNextAttemptAt > new Date());
+
+  leaseClaimed = false;
+  zoom.getZoomPastParticipants.mock.mockImplementation(async () => [{ registrant_id: 'known', duration: 10 }]);
+  t.mock.method(Batch, 'findById', () => select({ students: ['a', 'missing'] }));
+  t.mock.method(BatchEnrollment, 'find', () => select([]));
+  t.mock.method(Attendance, 'find', filter => select(filter.$or ? [{ student: 'a' }] : []));
+  t.mock.method(ZoomRegistration, 'find', () => ({
+    ...select([]), ...lean([{ student: 'a', zoomRegistrantId: 'known' }]),
+  }));
+  t.mock.method(ZoomIdentity, 'find', () => lean([]));
+  t.mock.method(User, 'find', filter => select(filter._id ? [{ _id: 'a' }, { _id: 'missing' }] : []));
+  assert.equal(await syncZoomAttendanceForLiveClass(classId), false);
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].update.$setOnInsert.status, 'present');
+  assert.deepEqual(writes[1].filter.isManualOverride, { $ne: true });
+  assert.deepEqual(writes[1].filter.attendanceSource, { $ne: 'manual' });
+  assert.equal(writes[1].update.$set.status, 'present');
+  assert.equal(states[1].zoomAttendanceSyncStatus, 'review');
+  assert.equal(states[1].zoomAttendanceUnresolvedCount, 1);
+});
+
+test('archives history and rejects attempts to reopen a completed class', async t => {
+  const cls = makeClass();
+  t.mock.method(LiveClass, 'findById', async () => cls);
+  t.mock.method(LiveClass, 'findOneAndUpdate', async (filter, update) => {
+    assert.deepEqual(filter.status, { $ne: 'live' });
+    assert.ok(update.$set.archivedAt instanceof Date);
+    return cls;
+  });
+  t.mock.method(RecordedLecture, 'updateOne', async () => assert.fail('Completed recording must be preserved'));
+  assert.equal(await archiveLiveClass(classId), true);
+  const res = response();
+  await updateLiveClass({ params: { id: classId }, body: { duration: 90 } }, res);
+  assert.equal(res.statusCode, 409);
+});
+
+test('Super Admin can confirm a transferred student absent and the manual decision is logged', async t => {
+  const cls = makeClass();
+  t.mock.method(LiveClass, 'findById', async () => cls);
+  t.mock.method(User, 'findOne', () => ({ select: async () => ({ _id: studentId }) }));
+  t.mock.method(Batch, 'findById', () => select({ students: [] }));
+  t.mock.method(BatchEnrollment, 'find', () => select([
+    { student: studentId, joinedAt: date('2025-01-01'), leftAt: date('2025-01-16') },
+  ]));
+  t.mock.method(Attendance, 'find', filter => select(filter.$or ? [{ student: studentId }] : []));
+  t.mock.method(ZoomRegistration, 'find', () => select([]));
+  t.mock.method(Attendance, 'findOne', () => lean(null));
+  t.mock.method(Attendance, 'findOneAndUpdate', async (filter, update, options) => {
+    assert.equal(filter.student, studentId);
+    assert.equal(update.$set.isManualOverride, true);
+    assert.equal(update.$set.status, 'absent');
+    assert.equal(update.$push.manualCorrections.reason, 'Reviewed attendance evidence');
+    assert.equal(options.upsert, true);
+    return update.$set;
+  });
+  t.mock.method(LiveClass, 'updateOne', async (filter, update) => {
+    assert.equal(filter.zoomAttendanceSyncStatus, 'review');
+    assert.equal(update.$set.zoomAttendanceUnresolvedCount, 0);
+  });
+
+  const request = {
+    params: { studentId, liveClassId: classId }, user: { id: 'admin', role: 'superadmin' },
+    body: { status: 'absent', reason: 'Reviewed attendance evidence' },
+  };
+  const res = response();
+  await updateManualAttendance(request, res);
+  assert.equal(res.statusCode, 200);
+  const denied = response();
+  await updateManualAttendance({ ...request, user: { role: 'admin' } }, denied);
+  assert.equal(denied.statusCode, 403);
+});
+
+test('student-specific registration returns the stored personal link', async t => {
+  const cls = makeClass({ zoomRegistrationEnabled: true, meetingLink: 'https://example.test/shared' });
+  const student = { _id: studentId, name: 'Ada Example', email: 'ada@example.test' };
+  let stored;
+  t.mock.method(User, 'countDocuments', async () => 1);
+  t.mock.method(ZoomRegistration, 'findOne', () => ({ select: async () => stored }));
+  t.mock.method(ZoomRegistration, 'updateOne', async (filter, update) => {
+    if (update.$setOnInsert) assert.ok(update.$set.registrationToken);
+    else {
+      assert.ok(filter.registrationToken);
+      stored = update.$set;
+    }
+    return { modifiedCount: 1 };
+  });
+  const register = t.mock.method(zoom, 'registerZoomMeetingStudent', async () => ({
+    registrant_id: 'personal-id', join_url: 'https://example.test/personal',
+  }));
+  assert.equal(await getStudentZoomLink(cls, student), 'https://example.test/personal');
+  assert.equal(await getStudentZoomLink(cls, student), 'https://example.test/personal');
+  assert.equal(await getStudentZoomLink({ ...cls, zoomRegistrationEnabled: false }, student), cls.meetingLink);
+  assert.equal(register.mock.callCount(), 1);
+});
+
+test('review display returns the authorized summary without attendance mutation', async t => {
+  t.mock.method(LiveClass, 'findById', () => select({ zoomAttendanceSyncStatus: 'review' }));
+  const res = response();
+  await getZoomAttendanceReview({ params: { id: classId } }, res);
+  assert.equal(res.body.review.zoomAttendanceSyncStatus, 'review');
+});
+
+test('baseline collects duplicate, orphan, and legacy counts using read-only operations', async () => {
+  const mockDb = {
+    collection: name => ({
+      countDocuments: async () => 2,
+      aggregate: pipeline => ({
+        toArray: async () => pipeline[0].$group ?
+          [{ groups: 1, extraRows: 2 }] : [{ total: name === 'attendances' ? 3 : 4 }],
+      }),
+    }),
+  };
+  const result = await collectAttendanceBaseline(mockDb);
+  assert.deepEqual(result.duplicateAttendance, { groups: 1, extraRows: 2 });
+  assert.equal(result.attendanceMissingClass, 3);
+  assert.equal(result.progressMissingLecture, 4);
+  assert.equal(result.legacyOrUnlabeledAttendance, 2);
+});
+
+test('runtime startup requires explicit database, strong JWT, and production Zoom configuration', t => {
+  const { config, validateRuntimeConfig } = require('../dist/config/env');
+  const original = { ...config, zoom: { ...config.zoom } };
+  t.after(() => Object.assign(config, original));
+  config.nodeEnv = 'test';
+  config.mongoUri = '';
+  assert.throws(validateRuntimeConfig, /MONGO_URI/);
+  config.mongoUri = 'mongodb://fixture.invalid/attendance';
+  config.jwtSecret = 'short';
+  assert.throws(validateRuntimeConfig, /JWT_SECRET/);
+  config.jwtSecret = require('node:crypto').randomBytes(32).toString('hex');
+  assert.doesNotThrow(validateRuntimeConfig);
+  config.nodeEnv = 'production';
+  config.zoom.webhookSecretToken = '';
+  assert.throws(validateRuntimeConfig, /Zoom API and webhook configuration/);
+});
+
+test('ordinary meetings keep registration off when class-only registration is enabled', async t => {
+  const { config } = require('../dist/config/env');
+  const original = config.zoom.registrationEnabled;
+  t.after(() => { config.zoom.registrationEnabled = original; });
+  config.zoom.registrationEnabled = true;
+  const approvalTypes = [];
+  t.mock.method(global, 'fetch', async (url, options) => {
+    if (String(url).startsWith('https://zoom.us/oauth/token')) {
+      return Response.json({ access_token: 'mock-only', expires_in: 3600 });
+    }
+    approvalTypes.push(JSON.parse(options.body).settings.approval_type);
+    return Response.json({ id: 123, join_url: 'https://example.test/join' }, { status: 201 });
+  });
+  const details = { topic: 'Fixture', startTime: date('2025-01-15T13:00:00Z'), duration: 60 };
+  await zoom.createZoomMeeting(details);
+  await zoom.createZoomMeeting({ ...details, requireRegistration: true });
+  assert.deepEqual(approvalTypes, [2, 0]);
+});
+
+test('stale live recovery uses the verified past instance, including when the UUID is missing', async t => {
+  const { recoverZoomOccurrence } = require('../dist/services/zoomOccurrence.service');
+  const cls = makeClass({ status: 'live', zoomMeetingUuid: undefined, endedAt: undefined });
+  t.mock.method(zoom, 'listZoomPastOccurrences', async meetingId => {
+    assert.equal(meetingId, cls.zoomMeetingId);
+    return [
+      { uuid: 'occasion-uuid', start_time: '2025-01-15T13:01:02Z' },
+      { uuid: 'later-class', start_time: '2025-02-15T13:01:00Z' },
+    ];
+  });
+  t.mock.method(LiveClass, 'find', async () => [cls]);
+  t.mock.method(LiveClass, 'findOneAndUpdate', async (filter, update) => {
+    assert.equal(filter.zoomMeetingUuid, null);
+    assert.equal(filter.zoomAttendanceLeaseToken, 'fixture-lease');
+    assert.ok(update.$set.zoomOccurrenceVerifiedAt instanceof Date);
+    return { ...cls, ...update.$set };
+  });
+  const verified = await recoverZoomOccurrence(cls, 'fixture-lease');
+  assert.equal(verified.status, 'ended');
+  assert.equal(verified.zoomMeetingUuid, 'occasion-uuid');
+});
+
+test('Zoom registration contender uses the winning personal link without a second external registration', async t => {
+  const cls = makeClass({ zoomRegistrationEnabled: true });
+  let lookups = 0;
+  t.mock.method(ZoomRegistration, 'findOne', () => ({
+    select: async () => (++lookups === 1 ? null : { joinUrl: 'https://example.test/winner' }),
+  }));
+  t.mock.method(User, 'countDocuments', async () => 1);
+  t.mock.method(ZoomRegistration, 'updateOne', async () => {
+    throw Object.assign(new Error('Duplicate key fixture'), { code: 11000 });
+  });
+  t.mock.method(zoom, 'registerZoomMeetingStudent', async () => assert.fail('Only the lease owner may register'));
+  assert.equal(await getStudentZoomLink(cls, {
+    _id: studentId, name: 'Ada Example', email: 'ada@example.test',
+  }), 'https://example.test/winner');
+});
+
+test('production configuration rejects development browser origins', t => {
+  const { config, validateRuntimeConfig } = require('../dist/config/env');
+  const previous = { ...config };
+  const previousOrigin = process.env.FRONTEND_URL;
+  t.after(() => {
+    Object.assign(config, previous);
+    if (previousOrigin === undefined) delete process.env.FRONTEND_URL;
+    else process.env.FRONTEND_URL = previousOrigin;
+  });
+  Object.assign(config, {
+    nodeEnv: 'production', mongoUri: 'mongodb://127.0.0.1:1/fixture',
+    jwtSecret: 'local-test-secret-length-requirement-only',
+    zoom: { accountId: 'test', clientId: 'test', clientSecret: 'test', webhookSecretToken: 'test' },
+  });
+  for (const origin of ['http://localhost:5173', 'https://127.0.0.1', 'https://lms.example.test/path']) {
+    config.frontendUrl = process.env.FRONTEND_URL = origin;
+    assert.throws(validateRuntimeConfig, /FRONTEND_URL/);
+  }
+  config.frontendUrl = process.env.FRONTEND_URL = 'https://lms.example.test';
+  assert.doesNotThrow(validateRuntimeConfig);
+});

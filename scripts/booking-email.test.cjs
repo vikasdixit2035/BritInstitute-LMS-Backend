@@ -4,14 +4,14 @@ const { test } = require('node:test');
 const http = require('node:http');
 process.env.RESEND_API_KEY = 'test-key-no-real-email';
 process.env.JWT_SECRET = 'isolated-booking-test-secret';
-const { startHarness, waitFor, config, User, Booking, SessionEmailQuota } = require('./booking-email-harness.cjs');
+const { nextBookingSlot, startHarness, waitFor, config, User, Booking, SessionEmailQuota } = require('./booking-email-harness.cjs');
 const { resetBookingReminders, processBookingEmails, processDueBookingEmails } = require('../dist/services/bookingEmail.service');
 
 test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
   const requests = [];
   const delivered = new Map();
   let mode = 'ok';
-  let failLearnerOnce = false;
+  let failOfficeOnce = false;
   const nativeFetch = global.fetch;
   // A real HTTP fixture exercises serialization, auth, error responses and retry
   // behavior. Its contract follows Resend's official /emails documentation.
@@ -24,8 +24,8 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
     res.setHeader('Content-Type', 'application/json');
     if (mode === 'outage') return res.writeHead(503).end('<html>Service unavailable</html>');
     if (mode === 'quota') return res.writeHead(429).end(JSON.stringify({ name: 'daily_quota_exceeded' }));
-    if (failLearnerOnce && body.to[0] === 'hhimanshu030@gmail.com') {
-      failLearnerOnce = false;
+    if (failOfficeOnce && body.to[0] === 'info@britinstitute.uk') {
+      failOfficeOnce = false;
       return res.writeHead(429, { 'Retry-After': '120' }).end(JSON.stringify({ name: 'rate_limit_exceeded' }));
     }
     const previous = delivered.get(key);
@@ -53,7 +53,7 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
     requests.length = 0;
     delivered.clear();
     mode = 'ok';
-    failLearnerOnce = false;
+    failOfficeOnce = false;
   };
   const quietBooking = async (hours = 4, extra = {}, user) => {
     config.resendApiKey = '';
@@ -63,28 +63,41 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
     return getBooking(response.body.booking._id);
   };
 
-  await t.test('immediately sends two confirmations; API responses hide private email state', async () => {
+  const approve = async booking => {
+    const previousKey = config.resendApiKey;
+    config.resendApiKey = '';
+    try {
+      const response = await h.request('PATCH', `/admin/${booking._id}`, {
+        status: 'accepted', meetingLink: 'https://zoom.us/j/participant-test',
+      }, h.mentor);
+      assert.equal(response.status, 200);
+    } finally {
+      config.resendApiKey = previousKey;
+    }
+  };
+
+  await t.test('immediately sends one office notification; API responses hide private email state', async () => {
     await reset();
     config.resendApiKey = 'test-key-no-real-email';
     const response = await h.create();
     assert.equal(response.status, 201);
     assert.equal(response.body.booking.emailNotifications, undefined);
     const id = response.body.booking._id;
-    await waitFor(async () => (await getBooking(id)).emailNotifications.filter(e => e.state === 'sent').length === 2);
-    assert.equal(delivered.size, 2);
-    assert.deepEqual(requests.map(r => r.body.to[0]).sort(), ['hhimanshu030@gmail.com', 'info@britinstitute.uk']);
+    await waitFor(async () => (await getBooking(id)).emailNotifications.filter(e => e.state === 'sent').length === 1);
+    assert.equal(delivered.size, 1);
+    assert.deepEqual(requests.map(r => r.body.to[0]), ['info@britinstitute.uk']);
     for (const request of requests) {
       assert.equal(request.path, '/emails');
       assert.equal(request.auth, 'Bearer test-key-no-real-email');
       assert.equal(request.body.from, 'Brit Institute <info@britinstitute.uk>');
       assert.equal(request.body.reply_to, 'info@britinstitute.uk');
-      assert.match(request.body.text, /Awaiting mentor approval/);
-      assert.match(request.body.text, /Europe\/London/);
+      assert.match(request.body.text, /requested a one-to-one mentoring session/);
+      assert.match(request.body.text, /UK Time/);
       assert.match(request.body.html, /SQL &lt;revision&gt; &amp;/);
       assert.doesNotMatch(request.body.html, /<revision>/);
     }
     const stored = await getBooking(id);
-    assert.equal(stored.emailNotifications.length, 4);
+    assert.equal(stored.emailNotifications.length, 2);
     for (const email of stored.emailNotifications.filter(e => e.kind === 'reminder')) {
       assert.equal(email.nextAttemptAt.getTime(), stored.dateTime.getTime() - 2 * 60 * 60_000);
     }
@@ -92,26 +105,25 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
     assert.equal(list.body.bookings[0].emailNotifications, undefined);
   });
 
-  await t.test('reminders start at two hours, include current join link, and are not repeated', async () => {
+  await t.test('approval includes the participant link and the office reminder sends once at two hours', async () => {
     await reset();
     let booking = await quietBooking();
     await processBookingEmails(String(booking._id));
-    const accepted = await h.request('PATCH', `/admin/${booking._id}`, { status: 'accepted', meetingLink: 'https://zoom.us/j/participant-test' }, h.mentor);
-    assert.equal(accepted.status, 200);
+    await approve(booking);
     await Booking.updateOne({ _id: booking._id }, { zoomStartUrl: 'https://zoom.us/s/private-host-token' });
     const due = new Date(booking.dateTime.getTime() - 2 * 60 * 60_000);
     await processDueBookingEmails(new Date(due.getTime() - 1));
     assert.equal(requests.length, 2);
     await processDueBookingEmails(due);
-    assert.equal(requests.length, 4);
+    assert.equal(requests.length, 3);
+    assert.match(requests[1].body.text, /https:\/\/zoom.us\/j\/participant-test/);
     for (const request of requests.slice(2)) {
       assert.match(request.body.subject, /Reminder/);
-      assert.match(request.body.text, /https:\/\/zoom.us\/j\/participant-test/);
       assert.doesNotMatch(request.body.text, /private-host-token/);
     }
     await processDueBookingEmails(due);
     await processBookingEmails(String(booking._id), due);
-    assert.equal(requests.length, 4);
+    assert.equal(requests.length, 3);
     booking = await getBooking(booking._id);
     assert.ok(booking.emailNotifications.every(e => e.state === 'sent' && e.providerId));
   });
@@ -120,8 +132,8 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
     await reset();
     const booking = await quietBooking();
     await Promise.all(Array.from({ length: 8 }, () => processBookingEmails(String(booking._id))));
-    assert.equal(requests.length, 2);
-    assert.equal(delivered.size, 2);
+    assert.equal(requests.length, 1);
+    assert.equal(delivered.size, 1);
   });
 
   await t.test('student and admin rescheduling replace only reminders and preserve confirmation delivery state', async () => {
@@ -130,22 +142,23 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
     await processBookingEmails(String(booking._id));
     const original = booking.dateTime;
     const confirmations = (await getBooking(booking._id)).emailNotifications.filter(e => e.kind === 'confirmation').map(e => String(e._id));
-    let next = new Date(original.getTime() + 2 * 60 * 60_000);
+    let next = nextBookingSlot(new Date(original.getTime() + 2 * 60 * 60_000));
     let response = await h.request('PATCH', `/${booking._id}/reschedule`, { dateTime: next.toISOString() });
     assert.equal(response.status, 200);
     booking = await getBooking(booking._id);
     assert.deepEqual(booking.emailNotifications.filter(e => e.kind === 'confirmation').map(e => String(e._id)), confirmations);
     assert.ok(booking.emailNotifications.filter(e => e.kind === 'confirmation').every(e => e.state === 'sent'));
     await processDueBookingEmails(new Date(original.getTime() - 2 * 60 * 60_000));
-    assert.equal(requests.length, 2);
-    next = new Date(next.getTime() + 2 * 60 * 60_000);
+    assert.equal(requests.length, 1);
+    next = nextBookingSlot(new Date(next.getTime() + 2 * 60 * 60_000));
     response = await h.request('PATCH', `/admin/${booking._id}`, { dateTime: next.toISOString() }, h.mentor);
     assert.equal(response.status, 200);
     booking = await getBooking(booking._id);
-    assert.equal(booking.emailNotifications.length, 4);
+    assert.equal(booking.emailNotifications.length, 2);
     assert.ok(booking.emailNotifications.filter(e => e.kind === 'confirmation').every(e => e.state === 'sent'));
+    await approve(booking);
     await processDueBookingEmails(new Date(next.getTime() - 2 * 60 * 60_000));
-    assert.equal(requests.length, 4);
+    assert.equal(requests.length, 3);
   });
 
   await t.test('cancellation, completion and past sessions suppress reminders', async () => {
@@ -156,17 +169,18 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
       if (terminal === 'cancelled') assert.equal((await h.request('PATCH', `/${booking._id}/cancel`)).status, 200);
       if (terminal === 'completed') assert.equal((await h.request('PATCH', `/admin/${booking._id}`, { status: 'completed' }, h.mentor)).status, 200);
       await processDueBookingEmails(terminal === 'past' ? booking.dateTime : new Date(booking.dateTime.getTime() - 2 * 60 * 60_000));
-      assert.equal(requests.length, 2);
+      assert.equal(requests.filter(request => /Reminder/.test(request.body.subject)).length, 0);
       assert.ok((await getBooking(booking._id)).emailNotifications.filter(e => e.kind === 'reminder').every(e => e.state === 'skipped'));
     }
   });
 
-  await t.test('late bookings send all four notifications immediately', async () => {
+  await t.test('approved sessions send due reminders when booked close to the start', async () => {
     await reset();
-    const booking = await quietBooking(1);
-    await processBookingEmails(String(booking._id));
-    assert.equal(requests.length, 4);
-    assert.equal(delivered.size, 4);
+    const booking = await quietBooking();
+    await approve(booking);
+    await processBookingEmails(String(booking._id), new Date(+booking.dateTime - 60 * 60_000));
+    assert.equal(requests.length, 3);
+    assert.equal(delivered.size, 3);
   });
 
   await t.test('provider failure never fails a booking; startup worker recovers persisted pending emails', async () => {
@@ -175,28 +189,27 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
     mode = 'outage';
     const response = await h.create();
     assert.equal(response.status, 201);
-    await waitFor(async () => (await getBooking(response.body.booking._id)).emailNotifications.filter(e => e.lastError).length === 2);
+    await waitFor(async () => (await getBooking(response.body.booking._id)).emailNotifications.filter(e => e.lastError).length === 1);
     assert.equal(delivered.size, 0);
     mode = 'ok';
     // Read pending state afresh, as a restarted server does.
     await processDueBookingEmails(new Date(Date.now() + 2 * 60_000));
-    assert.equal(delivered.size, 2);
-    assert.equal((await getBooking(response.body.booking._id)).emailNotifications.filter(e => e.state === 'sent').length, 2);
+    assert.equal(delivered.size, 1);
+    assert.equal((await getBooking(response.body.booking._id)).emailNotifications.filter(e => e.state === 'sent').length, 1);
   });
 
   await t.test('one failed recipient retries independently using Retry-After', async () => {
     await reset();
     const booking = await quietBooking();
-    failLearnerOnce = true;
+    failOfficeOnce = true;
     const now = new Date();
     await processBookingEmails(String(booking._id), now);
-    assert.equal(delivered.size, 1);
+    assert.equal(delivered.size, 0);
     await processBookingEmails(String(booking._id), new Date(now.getTime() + 119_999));
-    assert.equal(requests.length, 2);
+    assert.equal(requests.length, 1);
     await processBookingEmails(String(booking._id), new Date(now.getTime() + 120_000));
-    assert.equal(requests.length, 3);
-    assert.equal(delivered.size, 2);
-    assert.equal(requests.filter(r => r.body.to[0] === 'info@britinstitute.uk').length, 1);
+    assert.equal(requests.length, 2);
+    assert.equal(delivered.size, 1);
   });
 
   await t.test('lost provider responses retry the identical payload and key without duplicate delivery', async () => {
@@ -205,14 +218,14 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
     mode = 'ambiguous';
     const now = new Date();
     await processBookingEmails(String(booking._id), now);
-    assert.equal(delivered.size, 2);
+    assert.equal(delivered.size, 1);
     await User.updateOne({ _id: h.learner._id }, { name: 'Updated Name' });
     mode = 'ok';
     await processBookingEmails(String(booking._id), new Date(now.getTime() + 60_000));
-    assert.equal(delivered.size, 2);
-    assert.equal(requests.length, 4);
-    assert.deepEqual(requests[0].body, requests[2].body);
-    assert.equal(requests[0].key, requests[2].key);
+    assert.equal(delivered.size, 1);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[0].body, requests[1].body);
+    assert.equal(requests[0].key, requests[1].key);
     await User.updateOne({ _id: h.learner._id }, { name: 'Email Test Learner' });
   });
 
@@ -220,9 +233,9 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
     await reset();
     const booking = await quietBooking();
     const day = new Date().toISOString().slice(0, 10);
-    await SessionEmailQuota.create({ _id: day, keys: Array.from({ length: 99 }, (_, i) => `previous-${i}`), expiresAt: new Date(Date.now() + 86_400_000) });
+    await SessionEmailQuota.create({ _id: day, keys: Array.from({ length: 100 }, (_, i) => `previous-${i}`), expiresAt: new Date(Date.now() + 86_400_000) });
     await Promise.all(Array.from({ length: 5 }, () => processBookingEmails(String(booking._id))));
-    assert.equal(requests.length, 1);
+    assert.equal(requests.length, 0);
     assert.equal((await SessionEmailQuota.findById(day)).keys.length, 100);
     const deferred = (await getBooking(booking._id)).emailNotifications.find(e => /daily safety limit/.test(e.lastError || ''));
     assert.ok(deferred);
@@ -240,7 +253,7 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
     const stored = await getBooking(booking._id);
     assert.ok(stored.emailNotifications.filter(e => e.kind === 'confirmation').every(e => e.state === 'sent' && e.providerId));
     await processBookingEmails(String(booking._id));
-    assert.equal(requests.length, 2);
+    assert.equal(requests.length, 1);
   });
 
   await t.test('an expired worker lease is recovered after a crash', async () => {
@@ -252,10 +265,10 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
       'emailNotifications.0.lockToken': 'crashed-worker',
     } });
     await processDueBookingEmails(now);
-    assert.equal(requests.length, 1);
+    assert.equal(requests.length, 0);
     await processDueBookingEmails(new Date(now.getTime() + 60_000));
-    assert.equal(requests.length, 2);
-    assert.equal(delivered.size, 2);
+    assert.equal(requests.length, 1);
+    assert.equal(delivered.size, 1);
   });
 
   await t.test('ambiguous retries stop before provider idempotency protection expires', async () => {
@@ -264,20 +277,21 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
     const now = new Date();
     mode = 'ambiguous';
     await processBookingEmails(String(booking._id), now);
-    assert.equal(delivered.size, 2);
+    assert.equal(delivered.size, 1);
     mode = 'ok';
     await processBookingEmails(String(booking._id), new Date(now.getTime() + 23 * 60 * 60_000));
-    assert.equal(requests.length, 2);
+    assert.equal(requests.length, 1);
     assert.ok((await getBooking(booking._id)).emailNotifications.filter(e => e.kind === 'confirmation').every(e => e.state === 'failed'));
   });
 
   await t.test('summer session emails display UK daylight saving time', async () => {
     await reset();
     const year = new Date().getUTCFullYear() + 1;
-    const booking = await quietBooking(4, { dateTime: `${year}-07-15T12:00:00.000Z` });
+    const slot = nextBookingSlot(new Date(`${year}-07-15T09:00:00.000Z`));
+    const booking = await quietBooking(4, { dateTime: slot.toISOString() });
     await processBookingEmails(String(booking._id));
-    assert.equal(requests.length, 2);
-    assert.match(requests[0].body.text, /13:00 \(Europe\/London, UK time\)/);
+    assert.equal(requests.length, 1);
+    assert.match(requests[0].body.text, /10:00.*UK Time/);
   });
 
   await t.test('provider quota errors defer until UTC reset', async () => {
@@ -296,9 +310,13 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
     await processBookingEmails(String(booking._id), now);
     assert.equal(requests.length, 1);
     assert.equal(requests[0].body.to[0], 'info@britinstitute.uk');
-    await User.updateOne({ _id: h.other._id }, { email: 'hhimanshu030@gmail.com' });
-    await processBookingEmails(String(booking._id), new Date(now.getTime() + 15 * 60_000));
+    await approve(booking);
+    await processBookingEmails(String(booking._id), now);
+    assert.equal(requests.length, 1);
+    await User.updateOne({ _id: h.other._id }, { email: 'recovered-learner@example.invalid' });
+    await processBookingEmails(String(booking._id), new Date(now.getTime() + 16 * 60_000));
     assert.equal(requests.length, 2);
+    assert.equal(requests[1].body.to[0], 'recovered-learner@example.invalid');
   });
 
   await t.test('existing appointments receive no retroactive confirmation emails', async () => {

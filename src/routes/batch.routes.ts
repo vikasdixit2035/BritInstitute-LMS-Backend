@@ -5,7 +5,7 @@ import {
   createBatch, getBatches, getBatch,
   updateBatch, deleteBatch,
   addStudentToBatch, removeStudentFromBatch,
-  getStudentBatchReport,
+  getStudentBatchReport, getFormerBatchStudents,
 } from '../controllers/batch.controller';
 
 const router = Router();
@@ -22,6 +22,7 @@ router.delete('/:id', deleteBatch);
 // Student management within a batch
 router.post('/:id/students', addStudentToBatch);
 router.delete('/:id/students/:studentId', removeStudentFromBatch);
+router.get('/:id/students/former', getFormerBatchStudents);
 router.get('/:id/students/:studentId/report', getStudentBatchReport);
 
 export default router;

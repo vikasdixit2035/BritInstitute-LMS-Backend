@@ -1,9 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import mongoose from 'mongoose';
 import { Response } from 'express';
 import jwt from 'jsonwebtoken';
 import { Readable } from 'stream';
 import { AuthRequest } from '../middleware/auth.middleware';
 import { RecordedLecture, VideoType } from '../models/RecordedLecture.model';
+import { recordingCoverage } from '../services/recordingCoverage.service';
 import { LectureProgress } from '../models/LectureProgress.model';
 import { Batch } from '../models/Batch.model';
 import { User } from '../models/User.model';
@@ -11,6 +13,11 @@ import { config } from '../config/env';
 import { fetchZoomRecordingFile, ZoomApiError } from '../services/zoom.service';
 import { syncPendingZoomRecordings, syncZoomRecordingForLiveClass } from '../services/recordedLectureSync.service';
 import { LiveClass } from '../models/LiveClass.model';
+import { getAttendanceRoster } from '../services/attendanceRoster.service';
+import { finishedForAttendance } from '../services/attendanceScope.service';
+import {
+  parsePlaybackEvents, PlaybackProgressError, recordingMediaVersion, saveRecordingPlayback, startRecordingPlayback,
+} from '../services/recordingProgress.service';
 import { findLocalZoomRecording, isVideoStreamResponse } from '../services/recordingPlayback.service';
 
 type RequestUser = NonNullable<AuthRequest['user']>;
@@ -25,6 +32,8 @@ type StreamTokenPayload = {
 
 const staffRoles = ['teacher', 'admin', 'superadmin'];
 const isDirectVideoUrl = (url: string) => /\.(mp4|webm|ogg)(?:$|[?#])/i.test(url);
+const canTrackPlayback = (lecture: { recordingSource?: string; videoUrl: string }) =>
+  lecture.recordingSource === 'zoom' || isDirectVideoUrl(lecture.videoUrl);
 const streamableResponseHeaders = ['content-length', 'content-range', 'accept-ranges'] as const;
 const videoTypes: VideoType[] = ['youtube', 'drive', 'google_meet', 'zoom', 'other'];
 
@@ -44,7 +53,7 @@ const resolveRequestUser = async (req: AuthRequest): Promise<RequestUser | null>
     const decoded = jwt.verify(token, config.jwtSecret) as RequestUser;
     const user = await User.findById(decoded.id);
     if (!user || !user.isActive) return null;
-    return { id: decoded.id, role: decoded.role, username: decoded.username };
+    return { id: decoded.id, role: user.role, username: user.username };
   } catch {
     return null;
   }
@@ -59,7 +68,7 @@ const resolveStreamTokenUser = async (req: AuthRequest): Promise<RequestUser | n
     if (decoded.purpose !== 'recorded-stream' || decoded.lectureId !== req.params.id) return null;
     const user = await User.findById(decoded.id);
     if (!user || !user.isActive) return null;
-    return { id: decoded.id, role: decoded.role, username: decoded.username };
+    return { id: decoded.id, role: user.role, username: user.username };
   } catch {
     return null;
   }
@@ -78,7 +87,8 @@ const createStreamToken = (lectureId: string, user: RequestUser): string =>
     { expiresIn: '4h' }
   );
 
-const canAccessLecture = async (lecture: { batch: unknown }, user: RequestUser): Promise<boolean> => {
+const canAccessLecture = async (lecture: { batch: unknown; archivedAt?: Date }, user: RequestUser): Promise<boolean> => {
+  if (lecture.archivedAt) return false;
   if (staffRoles.includes(user.role)) return true;
 
   const batch = await Batch.exists({
@@ -95,6 +105,8 @@ const toClientLecture = (lecture: { toObject: () => any }) => {
   const isZoomRecording = data.recordingSource === 'zoom';
   return {
     ...data,
+    attendanceTrackingSupported: isZoomRecording || /\.mp4(?:$|[?#])/i.test(data.videoUrl),
+    coveragePolicy: 'full_video',
     isPlayable: !isZoomRecording || (data.recordingStatus === 'available' && Boolean(data.zoomDownloadUrl)),
   };
 };
@@ -102,12 +114,13 @@ const toClientLecture = (lecture: { toObject: () => any }) => {
 const toStudentLecture = (lecture: { toObject: () => any }) => {
   const data = toClientLecture(lecture);
   const isZoomRecording = data.recordingSource === 'zoom';
-  const canUseProtectedStream = isZoomRecording || isDirectVideoUrl(String(data.videoUrl || ''));
+  const canUseProtectedStream = canTrackPlayback(data);
   const playbackMode: PlaybackMode = canUseProtectedStream ? 'protected_stream' : 'blocked_external';
   const shouldHideSourceUrl = canUseProtectedStream || data.recordingSource === 'zoom';
 
+  const { zoomDownloadUrl, zoomShareUrl, zoomPlayUrl, ...studentData } = data;
   return {
-    ...data,
+    ...studentData,
     playbackMode,
     isPlayable: data.isPlayable && (canUseProtectedStream || data.recordingSource === 'manual'),
     videoUrl: shouldHideSourceUrl ? '' : data.videoUrl,
@@ -123,12 +136,19 @@ const getCleanString = (value: unknown) => String(value || '').trim();
 
 export const createRecordedLecture = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { batch, title, description, videoUrl, videoType, order } = req.body;
+    const { batch, title, description, videoUrl, videoType, order, liveClassId } = req.body;
     if (!batch || !title || !videoUrl) {
       res.status(400).json({ success: false, message: 'Batch, title and videoUrl are required' });
       return;
     }
+    if (liveClassId) {
+      await validateRecordingClass(liveClassId, batch);
+      if (await RecordedLecture.exists({ liveClass: liveClassId })) {
+        throw new PlaybackProgressError(409, 'EXISTING_RECORDING', 'This class already has a recording. Update its existing recording to preserve progress.');
+      }
+    }
     const lecture = await RecordedLecture.create({
+      ...(liveClassId ? { liveClass: liveClassId, fullVideoCreditRequired: true } : {}),
       batch, title, description: description || '', videoUrl, videoType: videoType || 'other',
       recordingSource: 'manual',
       recordingStatus: 'available',
@@ -136,13 +156,13 @@ export const createRecordedLecture = async (req: AuthRequest, res: Response): Pr
     });
     res.status(201).json({ success: true, lecture });
   } catch (err) {
-    res.status(500).json({ success: false, message: 'Server error', error: err });
+    sendRecordingError(res, err, 'Unable to create recording');
   }
 };
 
 export const getLecturesByBatch = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const lectures = await RecordedLecture.find({ batch: req.params.batchId }).sort({ order: 1, createdAt: -1 });
+    const lectures = await RecordedLecture.find({ batch: req.params.batchId, archivedAt: { $exists: false } }).sort({ order: 1, createdAt: -1 });
     res.json({ success: true, lectures: lectures.map(toClientLecture) });
   } catch (err) {
     res.status(500).json({ success: false, message: 'Server error', error: err });
@@ -155,6 +175,7 @@ export const getStudentLectures = async (req: AuthRequest, res: Response): Promi
     const batchIds = batches.map(b => b._id);
     const lectures = await RecordedLecture.find({
       batch: { $in: batchIds },
+      archivedAt: { $exists: false },
       $or: [
         { liveClass: { $exists: false } },
         { liveClass: null },
@@ -180,60 +201,134 @@ export const getStudentLectures = async (req: AuthRequest, res: Response): Promi
       return liveClass.status === 'ended' || endedByTime;
     });
 
-    const enriched = await Promise.all(
-      visibleLectures.map(async (lec) => {
-        const prog = await LectureProgress.findOne({ lecture: lec._id, student: req.user!.id });
-        return {
-          ...toStudentLecture(lec),
-          isCompleted: prog ? prog.isCompleted : false,
-          watchDuration: prog ? prog.watchDuration : 0,
-          lastPosition: prog?.lastPosition ?? 0,
-          verifiedWatchSeconds: prog?.verifiedWatchSeconds ?? 0,
-        };
-      })
-    );
+    const progress = await LectureProgress.find({
+      student: req.user!.id, lecture: { $in: visibleLectures.map(lecture => lecture._id) },
+    }).lean();
+    const byLecture = new Map(progress.map(row => [String(row.lecture), row]));
+    const enriched = visibleLectures.map(lecture => ({
+      ...toStudentLecture(lecture),
+      ...publicProgress(byLecture.get(String(lecture._id))),
+      ...recordingCoverage(byLecture.get(String(lecture._id)), recordingMediaVersion(lecture)),
+    }));
+    res.set('Cache-Control', 'private, no-store');
     res.json({ success: true, lectures: enriched });
   } catch (err) {
     res.status(500).json({ success: false, message: 'Server error', error: err });
   }
 };
 
+const publicProgress = (progress?: {
+  isCompleted: boolean; watchDuration: number; lastPosition: number; verifiedWatchSeconds: number;
+  attendanceClass?: unknown; recordingAttendanceEarnedAt?: Date;
+  _id?: unknown; lecture?: unknown; student?: unknown; batch?: unknown; createdAt?: Date; updatedAt?: Date;
+} | null, includeMetadata = false) => ({
+  ...(includeMetadata && progress ? {
+    _id: progress._id, lecture: progress.lecture, student: progress.student, batch: progress.batch,
+    createdAt: progress.createdAt, updatedAt: progress.updatedAt,
+  } : {}),
+  isCompleted: progress?.isCompleted ?? false,
+  watchDuration: progress?.watchDuration ?? 0,
+  lastPosition: progress?.lastPosition ?? 0,
+  verifiedWatchSeconds: progress?.verifiedWatchSeconds ?? 0,
+  attendanceClass: progress?.attendanceClass,
+  recordingAttendanceEarnedAt: progress?.recordingAttendanceEarnedAt,
+});
+
+const sendRecordingError = (res: Response, error: unknown, fallback: string): void => {
+  if (error instanceof PlaybackProgressError) {
+    res.status(error.status).json({ success: false, code: error.code, message: error.message });
+    return;
+  }
+  if ((error as { code?: number })?.code === 11000) {
+    res.status(409).json({ success: false, message: 'A recording or playback record already exists. Refresh and retry.' });
+    return;
+  }
+  res.status(500).json({ success: false, message: fallback });
+};
+
+const validateRecordingClass = async (classId: unknown, batchId: unknown) => {
+  if (typeof classId !== 'string' || !mongoose.isValidObjectId(classId) ||
+      !await LiveClass.exists({ _id: classId, batch: batchId, status: 'ended' })) {
+    throw new PlaybackProgressError(400, 'INVALID_CLASS_LINK', 'Select a finished class from the recording’s batch.');
+  }
+};
+
+const getTrackableLecture = async (req: AuthRequest) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    throw new PlaybackProgressError(400, 'INVALID_RECORDING', 'Invalid recording ID');
+  }
+  if (req.user?.role !== 'student') {
+    throw new PlaybackProgressError(403, 'STUDENT_REQUIRED', 'Recording attendance requires a student account');
+  }
+  const lecture = await RecordedLecture.findById(req.params.id);
+  if (!lecture) throw new PlaybackProgressError(404, 'RECORDING_MISSING', 'Lecture not found');
+  if (!await canAccessLecture(lecture, req.user)) {
+    throw new PlaybackProgressError(403, 'ACCESS_DENIED', 'You do not have access to this recorded lecture');
+  }
+  if (lecture.recordingStatus !== 'available') {
+    throw new PlaybackProgressError(409, 'RECORDING_UNAVAILABLE', 'Recording unavailable');
+  }
+  if (!canTrackPlayback(lecture)) {
+    throw new PlaybackProgressError(409, 'UNSUPPORTED_PLAYER', 'This player cannot verify attendance. Use an LMS-tracked recording.');
+  }
+  return lecture;
+};
+
+export const issuePlaybackSession = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const lecture = await getTrackableLecture(req);
+    const student = req.user!.id;
+    let attendanceClass: string | undefined;
+    if (lecture.liveClass) {
+      const cls = await LiveClass.findById(lecture.liveClass);
+      if (cls && finishedForAttendance(cls) && String(cls.batch) === String(lecture.batch) &&
+          (await getAttendanceRoster(cls)).has(student)) attendanceClass = String(cls._id);
+    }
+    const { progress, coverage, ...playback } = await startRecordingPlayback(student, lecture, attendanceClass, req.body?.takeOver === true);
+    res.set('Cache-Control', 'private, no-store').json({
+      success: true, ...playback, progress: { ...publicProgress(progress), ...coverage },
+      attendanceEligible: Boolean(attendanceClass),
+    });
+  } catch (error) {
+    sendRecordingError(res, error, 'Unable to start playback verification');
+  }
+};
+
 export const updateProgress = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const id = req.params.id;
+    const lecture = await getTrackableLecture(req);
     const student = req.user!.id;
-    const { playbackPosition, playbackSessionId, playing } = req.body;
-    if (!mongoose.isValidObjectId(id) || typeof playbackPosition !== 'number' || !Number.isFinite(playbackPosition) || playbackPosition < 0) {
-      res.status(400).json({success:false, message:'Invalid playback progress'}); return;
-    }
-    const lecture = await RecordedLecture.findById(id);
-    if (!lecture) { res.status(404).json({success:false,message:'Lecture not found'}); return; }
-    if (!(await canAccessLecture(lecture, req.user!))) { res.status(403).json({success:false,message:'Access denied'}); return; }
-    if (lecture.recordingStatus !== 'available') { res.status(409).json({success:false,message:'Recording unavailable'}); return; }
-    const session = await mongoose.startSession();
-    let progress;
-    try {
-      await session.withTransaction(async () => {
-        const previous = await LectureProgress.findOne({lecture:id,student}).session(session);
-        const now = new Date();
-        const validSession = typeof playbackSessionId === 'string' && playbackSessionId.length > 0 && playbackSessionId.length <= 100;
-        let credit = 0;
-        if (validSession && playing === true && previous?.heartbeatPlaying && previous.playbackSessionId === playbackSessionId && previous.lastHeartbeatAt && previous.lastHeartbeatPosition !== undefined) {
-          const elapsed = (+now - +previous.lastHeartbeatAt) / 1000;
-          const movement = playbackPosition - previous.lastHeartbeatPosition;
-          if (elapsed >= 1 && elapsed <= 15 && movement > 0 && movement <= elapsed * 2 + 0.5) credit = Math.min(elapsed, movement);
-        }
-        const verified = (previous?.verifiedWatchSeconds ?? 0) + credit;
-        progress = await LectureProgress.findOneAndUpdate({lecture:id,student}, {$set:{batch:lecture.batch,lastPosition:playbackPosition,verifiedWatchSeconds:verified,watchDuration:Math.max(previous?.watchDuration ?? 0, Math.floor(verified)),isCompleted:previous?.isCompleted === true || verified >= 600,lastHeartbeatAt:now,lastHeartbeatPosition:playbackPosition,playbackSessionId:validSession ? playbackSessionId : '',heartbeatPlaying:validSession && playing === true}}, {session,upsert:true,new:true,runValidators:true});
+    const { playbackToken, events, playbackPosition } = req.body ?? {};
+    if (typeof playbackToken === 'string' && /^[A-Za-z0-9_-]{43}$/.test(playbackToken)) {
+      const { progress, coverage, acknowledgedSequence } = await saveRecordingPlayback(student, req.params.id, playbackToken, parsePlaybackEvents(events));
+      res.set('Cache-Control', 'private, no-store').json({
+        success: true, acknowledgedSequence, progress: { ...publicProgress(progress, true), ...coverage },
       });
-    } finally { await session.endSession(); }
-    res.json({success:true,progress});
-  } catch (error) { console.error('Recording progress error',error); res.status(500).json({success:false,message:'Unable to save progress'}); }
+      return;
+    }
+    if (playbackToken !== undefined || events !== undefined ||
+        typeof playbackPosition !== 'number' || !Number.isFinite(playbackPosition) || playbackPosition < 0) {
+      throw new PlaybackProgressError(400, 'INVALID_PROGRESS', 'Invalid playback progress');
+    }
+
+    // Older clients can still save a bookmark. Only a server-issued session can earn new watch credit.
+    const key = { lecture: lecture._id, student };
+    await LectureProgress.updateOne(key, { $setOnInsert: { batch: lecture.batch } }, { upsert: true });
+    await LectureProgress.updateOne({ ...key, verifiedPlaybackProtocol: { $ne: true } }, {
+      $set: { lastPosition: playbackPosition },
+    });
+    const progress = await LectureProgress.findOne(key).lean();
+    res.set('Cache-Control', 'private, no-store').json({
+      success: true, progress: { ...publicProgress(progress, true), ...recordingCoverage(progress, recordingMediaVersion(lecture)) }, tracking: 'session_required',
+    });
+  } catch (error) {
+    sendRecordingError(res, error, 'Unable to save playback progress');
+  }
 };
 
 export const getAllLectures = async (_req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const lectures = await RecordedLecture.find().populate('batch', 'name').sort({ createdAt: -1 });
+    const lectures = await RecordedLecture.find({ archivedAt: { $exists: false } }).populate('batch', 'name').sort({ createdAt: -1 });
     res.json({ success: true, lectures: lectures.map(toClientLecture) });
   } catch (err) {
     res.status(500).json({ success: false, message: 'Server error', error: err });
@@ -426,6 +521,24 @@ export const updateLecture = async (req: AuthRequest, res: Response): Promise<vo
       return;
     }
 
+    if (lecture.archivedAt) {
+      throw new PlaybackProgressError(409, 'RECORDING_ARCHIVED', 'Archived recordings are retained for attendance history.');
+    }
+    const batchId = req.body.batch ?? lecture.batch;
+    if (String(batchId) !== String(lecture.batch) &&
+        (lecture.liveClass || await LectureProgress.exists({ lecture: lecture._id }))) {
+      throw new PlaybackProgressError(409, 'BATCH_LOCKED', 'This recording has a class link or student progress and must stay in its original batch.');
+    }
+    if (req.body.liveClassId !== undefined) {
+      if (lecture.liveClass && String(lecture.liveClass) !== req.body.liveClassId) {
+        throw new PlaybackProgressError(409, 'CLASS_LOCKED', 'The original class link cannot be changed.');
+      }
+      if (!lecture.liveClass && req.body.liveClassId) {
+        await validateRecordingClass(req.body.liveClassId, batchId);
+        lecture.liveClass = req.body.liveClassId;
+        lecture.fullVideoCreditRequired = true;
+      }
+    }
     if (req.body.batch !== undefined) lecture.batch = req.body.batch;
     if (req.body.title !== undefined) {
       const title = getCleanString(req.body.title);
@@ -453,6 +566,7 @@ export const updateLecture = async (req: AuthRequest, res: Response): Promise<vo
       lecture.videoUrl = videoUrl;
 
       if (replacingRecording) {
+        lecture.mediaRevision = randomUUID();
         lecture.recordingSource = 'manual';
         lecture.recordingStatus = 'available';
         lecture.zoomRecordingFileId = undefined;
@@ -468,18 +582,18 @@ export const updateLecture = async (req: AuthRequest, res: Response): Promise<vo
     await lecture.save();
     res.json({ success: true, lecture: toClientLecture(lecture) });
   } catch (err) {
-    res.status(500).json({ success: false, message: 'Server error', error: err });
+    sendRecordingError(res, err, 'Unable to update recording');
   }
 };
 
 export const deleteLecture = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const lecture = await RecordedLecture.findByIdAndDelete(req.params.id);
+    const lecture = await RecordedLecture.findByIdAndUpdate(req.params.id, { $set: { archivedAt: new Date() } });
     if (!lecture) {
       res.status(404).json({ success: false, message: 'Lecture not found' });
       return;
     }
-    res.json({ success: true, message: 'Lecture deleted' });
+    res.json({ success: true, message: 'Lecture archived. Student progress was preserved.' });
   } catch (err) {
     res.status(500).json({ success: false, message: 'Server error', error: err });
   }

@@ -1,8 +1,8 @@
 import mongoose, { Document, Schema } from 'mongoose';
 
-export type LiveClassStatus = 'scheduled' | 'live' | 'ended';
+export type LiveClassStatus = 'scheduled' | 'live' | 'ended' | 'cancelled';
 
-export type ZoomAttendanceSyncStatus = 'pending' | 'completed';
+export type ZoomAttendanceSyncStatus = 'pending' | 'syncing' | 'failed' | 'review' | 'completed';
 
 export interface ILiveClass extends Document {
   batch: mongoose.Types.ObjectId;
@@ -13,6 +13,16 @@ export interface ILiveClass extends Document {
   zoomMeetingUuid?: string;
   zoomAttendanceSyncStatus?: ZoomAttendanceSyncStatus;
   zoomAttendanceLastAttemptAt?: Date;
+  zoomAttendanceNextAttemptAt?: Date;
+  zoomAttendanceAttempts?: number;
+  zoomAttendanceFailure?: string;
+  zoomAttendanceLeaseUntil?: Date;
+  zoomAttendanceLeaseToken?: string;
+  zoomAttendanceReview?: Array<{ name: string; reason: string }>;
+  zoomAttendanceUnresolvedCount?: number;
+  zoomOccurrenceVerifiedAt?: Date;
+  zoomRegistrationEnabled?: boolean;
+  archivedAt?: Date;
   zoomStartUrl?: string;
   scheduledAt: Date;
   duration: number; // minutes
@@ -56,12 +66,22 @@ const liveClassSchema = new Schema<ILiveClass>(
     },
     zoomAttendanceSyncStatus: {
       type: String,
-      enum: ['pending', 'completed'],
+      enum: ['pending', 'syncing', 'failed', 'review', 'completed'],
       default: 'pending',
     },
     zoomAttendanceLastAttemptAt: {
       type: Date,
     },
+    zoomAttendanceNextAttemptAt: Date,
+    zoomAttendanceAttempts: Number,
+    zoomAttendanceFailure: String,
+    zoomAttendanceLeaseUntil: Date,
+    zoomAttendanceLeaseToken: { type: String, select: false },
+    zoomAttendanceReview: { type: [{ _id: false, name: String, reason: String }], select: false },
+    zoomAttendanceUnresolvedCount: Number,
+    zoomOccurrenceVerifiedAt: Date,
+    zoomRegistrationEnabled: Boolean,
+    archivedAt: Date,
     zoomStartUrl: {
       type: String,
     },
@@ -86,7 +106,7 @@ const liveClassSchema = new Schema<ILiveClass>(
     },
     status: {
       type: String,
-      enum: ['scheduled', 'live', 'ended'],
+      enum: ['scheduled', 'live', 'ended', 'cancelled'],
       default: 'scheduled',
     },
     createdBy: {
@@ -98,8 +118,12 @@ const liveClassSchema = new Schema<ILiveClass>(
   { timestamps: true }
 );
 
+liveClassSchema.index({ zoomMeetingId: 1, scheduledAt: 1 });
+liveClassSchema.index({ status: 1, zoomAttendanceSyncStatus: 1, zoomAttendanceNextAttemptAt: 1 });
 liveClassSchema.index({ batch: 1, scheduledAt: -1 });
 liveClassSchema.index({ scheduledAt: 1, status: 1 });
+
+liveClassSchema.index({ updatedAt: -1 });
 
 export const LiveClass = mongoose.model<ILiveClass>(
   'LiveClass',

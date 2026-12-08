@@ -6,6 +6,7 @@ export interface IBatch extends Document {
   course: mongoose.Types.ObjectId;
   students: mongoose.Types.ObjectId[];
   isActive: boolean;
+  archivedAt?: Date;
   startDate: Date;
   endDate?: Date;
   createdBy: mongoose.Types.ObjectId;
@@ -20,11 +21,14 @@ const batchSchema = new Schema<IBatch>(
     course: { type: Schema.Types.ObjectId, ref: 'Course', required: true },
     students: [{ type: Schema.Types.ObjectId, ref: 'User' }],
     isActive: { type: Boolean, default: true },
+    archivedAt: Date,
     startDate: { type: Date, required: true },
     endDate: { type: Date },
     createdBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
   },
   { timestamps: true }
 );
+
+batchSchema.index({ updatedAt: -1 });
 
 export const Batch = mongoose.model<IBatch>('Batch', batchSchema);

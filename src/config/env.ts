@@ -4,24 +4,38 @@ dotenv.config();
 export const config = {
   port: process.env.PORT || 5001,
   nodeEnv: process.env.NODE_ENV || 'development',
-  // mongoUri: process.env.MONGO_URI || 'mongodb://localhost:27017/britInstiuteLMS',
-    // mongoUri: process.env.MONGO_URI || "mongodb+srv://hollum79_db_user:KCjVlQihGYjzDh9J@cluster0.ksrcn2b.mongodb.net/test?appName=Cluster0/brit_placement",
-   mongoUri: process.env.MONGO_URI || "mongodb+srv://sandeep_db_user:Edtech%404545@cluster0.el7dlkr.mongodb.net/test?retryWrites=true&w=majority",
-
-   
-  jwtSecret: process.env.JWT_SECRET || 'brit_secret_key',
+  mongoUri: process.env.MONGO_URI?.trim() || '',
+  jwtSecret: process.env.JWT_SECRET?.trim() || '',
+  batchArchivePin: process.env.BATCH_ARCHIVE_PIN?.trim() || '',
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
   frontendUrl: process.env.FRONTEND_URL || 'http://localhost:5173',
   inactivityTimeoutMinutes: Number(process.env.INACTIVITY_TIMEOUT_MINUTES || 30),
-  resendApiKey: process.env.RESEND_API_KEY || '',
+  resendApiKey: process.env.RESEND_API_KEY?.trim() || '',
   zoom: {
-    accountId: process.env.ZOOM_ACCOUNT_ID || '',
-    clientId: process.env.ZOOM_CLIENT_ID || '',
-    clientSecret: process.env.ZOOM_CLIENT_SECRET || '',
-    webhookSecretToken: process.env.ZOOM_WEBHOOK_SECRET_TOKEN || '',
-
-    
+    accountId: process.env.ZOOM_ACCOUNT_ID?.trim() || '',
+    clientId: process.env.ZOOM_CLIENT_ID?.trim() || '',
+    clientSecret: process.env.ZOOM_CLIENT_SECRET?.trim() || '',
+    registrationEnabled: process.env.ZOOM_STUDENT_REGISTRATION === 'true',
+    webhookSecretToken: process.env.ZOOM_WEBHOOK_SECRET_TOKEN?.trim() || '',
   },
-  
+};
 
+export const validateRuntimeConfig = (): void => {
+  if (!config.mongoUri) throw new Error('MONGO_URI is required');
+  if (config.jwtSecret.length < 32 || /^(.)\1+$/.test(config.jwtSecret)) {
+    throw new Error('JWT_SECRET must contain at least 32 characters and be generated securely');
+  }
+  if (config.nodeEnv === 'production') {
+    const { accountId, clientId, clientSecret, webhookSecretToken } = config.zoom;
+    if ([accountId, clientId, clientSecret, webhookSecretToken].some(value => !value.trim())) {
+      throw new Error('Production Zoom API and webhook configuration is required');
+    }
+    let frontend: URL | undefined;
+    try { if (process.env.FRONTEND_URL) frontend = new URL(config.frontendUrl); } catch { /* handled below */ }
+    if (!frontend || frontend.protocol !== 'https:' || frontend.username || frontend.password ||
+        config.frontendUrl !== frontend.origin ||
+        /^(?:localhost|.*\.localhost|127\..*|0\.0\.0\.0|\[::1\])$/i.test(frontend.hostname)) {
+      throw new Error('Production requires FRONTEND_URL to be an explicit HTTPS origin without a trailing slash');
+    }
+  }
 };

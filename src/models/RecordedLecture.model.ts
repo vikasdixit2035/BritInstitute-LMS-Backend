@@ -21,6 +21,9 @@ export interface IRecordedLecture extends Document {
   recordingStartedAt?: Date;
   recordingCompletedAt?: Date;
   order: number;
+  archivedAt?: Date;
+  mediaRevision?: string;
+  fullVideoCreditRequired?: boolean;
   uploadedBy: mongoose.Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
@@ -44,6 +47,9 @@ const recordedLectureSchema = new Schema<IRecordedLecture>(
     recordingStartedAt: { type: Date },
     recordingCompletedAt: { type: Date },
     order: { type: Number, default: 0 },
+    archivedAt: Date,
+    mediaRevision: String,
+    fullVideoCreditRequired: Boolean,
     uploadedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
   },
   { timestamps: true }
@@ -52,5 +58,7 @@ const recordedLectureSchema = new Schema<IRecordedLecture>(
 recordedLectureSchema.index({ batch: 1, order: 1 });
 recordedLectureSchema.index({ liveClass: 1 }, { unique: true, sparse: true });
 recordedLectureSchema.index({ recordingSource: 1, recordingStatus: 1 });
+
+recordedLectureSchema.index({ updatedAt: -1 });
 
 export const RecordedLecture = mongoose.model<IRecordedLecture>('RecordedLecture', recordedLectureSchema);

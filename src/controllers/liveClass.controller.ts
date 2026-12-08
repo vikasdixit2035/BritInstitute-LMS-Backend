@@ -1,26 +1,26 @@
+import { isCancelledClass } from '../services/attendanceScope.service';
+import { loadStudentAttendance, publicAttendanceRow } from '../services/attendanceCalculation.service';
 import mongoose from 'mongoose';
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth.middleware';
 import { LiveClass } from '../models/LiveClass.model';
 import { Attendance } from '../models/Attendance.model';
 import { Batch } from '../models/Batch.model';
-import { createZoomMeeting, deleteZoomMeeting, updateZoomMeeting, ZoomApiError } from '../services/zoom.service';
-import { deleteRecordedLectureForLiveClass, syncRecordedLectureForLiveClass } from '../services/recordedLectureSync.service';
+import { createZoomMeeting, updateZoomMeeting, ZoomApiError } from '../services/zoom.service';
+import { syncRecordedLectureForLiveClass } from '../services/recordedLectureSync.service';
 import { parseUkDateTime } from '../utils/ukTime';
 import { User } from '../models/User.model';
+import { config } from '../config/env';
+import { archiveLiveClass } from '../services/attendanceArchive.service';
+import { getStudentZoomLink } from '../services/zoomRegistration.service';
 
 const sendLiveClassError = (res: Response, err: unknown, fallback: string): void => {
   if (err instanceof ZoomApiError) {
-    res.status(502).json({ success: false, message: err.message });
+    res.status(err.status === 409 ? 409 : 502).json({ success: false, message: err.message });
     return;
   }
 
   res.status(500).json({ success: false, message: fallback });
-};
-
-const getErrorMessage = (err: unknown, fallback: string): string => {
-  if (err instanceof Error) return err.message;
-  return fallback;
 };
 
 const getScheduledEndAt = (cls: { scheduledAt: Date; duration: number }) =>
@@ -47,6 +47,11 @@ export const createLiveClass = async (req: AuthRequest, res: Response): Promise<
       return;
     }
 
+    if (!mongoose.isValidObjectId(batch) || !await Batch.exists({ _id: batch, isActive: true })) {
+      res.status(400).json({ success: false, message: 'An active batch is required' });
+      return;
+    }
+
     const startTime = parseUkDateTime(scheduledAt);
     if (!startTime) {
       res.status(400).json({ success: false, message: 'Invalid scheduled date' });
@@ -55,6 +60,7 @@ export const createLiveClass = async (req: AuthRequest, res: Response): Promise<
 
     const meetingDuration = Number(duration) || 60;
     const zoomMeeting = await createZoomMeeting({
+      requireRegistration: config.zoom.registrationEnabled,
       topic: `${classNumber} - ${topic}`,
       startTime,
       duration: meetingDuration,
@@ -67,6 +73,7 @@ export const createLiveClass = async (req: AuthRequest, res: Response): Promise<
       meetingLink: zoomMeeting.join_url,
       zoomMeetingId: String(zoomMeeting.id),
       zoomMeetingUuid: zoomMeeting.uuid,
+      zoomRegistrationEnabled: config.zoom.registrationEnabled,
       zoomStartUrl: zoomMeeting.start_url,
       scheduledAt: startTime,
       duration: meetingDuration,
@@ -82,12 +89,12 @@ export const createLiveClass = async (req: AuthRequest, res: Response): Promise<
 export const getLiveClassesByBatch = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { batchId } = req.params;
-    const liveClasses = await LiveClass.find({ batch: batchId })
+    const liveClasses = await LiveClass.find({ batch: batchId, archivedAt: { $exists: false } })
       .populate('batch', 'name course')
       .populate('instructor', 'name username')
       .sort({ scheduledAt: -1 });
     await expireScheduledClasses(liveClasses);
-    const refreshedLiveClasses = await LiveClass.find({ batch: batchId })
+    const refreshedLiveClasses = await LiveClass.find({ batch: batchId, archivedAt: { $exists: false } })
       .populate('batch', 'name course')
       .populate('instructor', 'name username')
       .sort({ scheduledAt: -1 });
@@ -97,102 +104,45 @@ export const getLiveClassesByBatch = async (req: AuthRequest, res: Response): Pr
   }
 };
 
+export const getOngoingStudentClasses = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const batches = await Batch.find({ students: req.user!.id, isActive: true }).select('_id').lean();
+    const liveClasses = await LiveClass.find({
+      batch: { $in: batches.map(batch => batch._id) }, status: 'live', archivedAt: { $exists: false },
+    }).select('classNumber topic scheduledAt duration status').sort({ startedAt: -1 }).lean();
+    res.set('Cache-Control', 'private, no-store').json({ success: true, liveClasses });
+  } catch (error) {
+    sendLiveClassError(res, error, 'Unable to load ongoing classes');
+  }
+};
+
 export const getStudentLiveClasses = async (
   req: AuthRequest,
   res: Response
 ): Promise<void> => {
   try {
-    const studentId = req.user!.id;
-
-    // Student ke active batches
-    const batches = await Batch.find({
-      students: studentId,
-      isActive: true,
+    const scope = await loadStudentAttendance(req.user!.id);
+    const batches = await Batch.find({ _id: { $in: scope.batchIds } }).select('name').lean();
+    const batchNames = new Map(batches.map(batch => [String(batch._id), batch.name]));
+    const visible = scope.rows.filter(row => row.completed || row.cancelled ||
+      scope.currentIds.has(String(row.cls.batch)));
+    const liveClasses = visible.map(row => {
+      const { zoomStartUrl, ...cls } = row.cls.toObject();
+      const canJoin = scope.currentIds.has(String(row.cls.batch)) && !row.cancelled &&
+        (cls.status === 'live' || (cls.status === 'scheduled' && !isExpiredScheduledClass(row.cls)));
+      return {
+        ...cls,
+        status: row.cancelled ? 'cancelled' : cls.status,
+        meetingLink: canJoin ? cls.meetingLink : '',
+        canJoin,
+        attendance: row.cancelled || row.completed ? row.liveStatus : null,
+        attendanceSource: row.record?.attendanceSource ?? null,
+        isManualOverride: row.manual,
+        classAttendance: publicAttendanceRow(row),
+        batchName: batchNames.get(String(row.cls.batch)) ?? null,
+      };
     });
-
-    const batchIds = batches.map((batch) => batch._id);
-
-    // Existing scheduled-class expiry behaviour preserve karein
-    const liveClasses = await LiveClass.find({
-      batch: { $in: batchIds },
-    }).sort({ scheduledAt: -1 });
-
-    await expireScheduledClasses(liveClasses);
-
-    // Expiry ke baad updated class status load karein
-    const currentLiveClasses = await LiveClass.find({
-      batch: { $in: batchIds },
-    }).sort({ scheduledAt: -1 });
-
-    const enriched = await Promise.all(
-      currentLiveClasses.map(async (cls) => {
-        const att = await Attendance.findOne({
-          liveClass: cls._id,
-          student: studentId,
-        });
-
-        const liveClass = cls.toObject();
-
-        // Student ko Zoom host start URL expose na karein
-        delete liveClass.zoomStartUrl;
-
-        // return {
-        //   ...liveClass,
-
-        //   // Existing frontend compatibility
-        //   attendance: att?.status ?? null,
-
-        //   // New field: live, recorded, legacy, ya null
-        //   attendanceSource:
-        //     att?.status === 'present'
-        //       ? att.attendanceSource ?? 'legacy'
-        //       : null,
-        // };
-
-//         return {
-//   ...liveClass,
-//   attendance: att?.status ?? null,
-//   attendanceSource:
-//     att?.status === 'present'
-//       ? att.attendanceSource ?? 'legacy'
-//       : null,
-// };
-
-let liveAttendance:
-  | 'present'
-  | 'absent'
-  | 'unresolved'
-  | null = null;
-
-if (cls.status !== 'scheduled') {
-  if (att?.isManualOverride === true) {
-    liveAttendance = att.status;
-  } else if (
-    att?.status === 'present' &&
-    att.attendanceSource === 'live'
-  ) {
-    liveAttendance = 'present';
-  } else if (cls.status === 'ended') {
-    liveAttendance =
-      cls.zoomAttendanceSyncStatus === 'completed'
-        ? 'absent'
-        : 'unresolved';
-  }
-}
-
-return {
-  ...liveClass,
-  attendance: liveAttendance,
-  attendanceSource: att?.attendanceSource ?? null,
-  isManualOverride: att?.isManualOverride ?? false,
-};
-      })
-    );
-
-    res.json({
-      success: true,
-      liveClasses: enriched,
-    });
+    res.set('Cache-Control', 'private, no-store').json({ success: true, liveClasses, summary: scope.summary });
   } catch (err) {
     sendLiveClassError(
       res,
@@ -204,12 +154,12 @@ return {
 
 export const getAllLiveClasses = async (_req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const liveClasses = await LiveClass.find()
+    const liveClasses = await LiveClass.find({ archivedAt: { $exists: false } })
       .populate({ path: 'batch', select: 'name course', populate: { path: 'course', select: 'title' } })
       .populate('instructor', 'name username')
       .sort({ scheduledAt: -1 });
     await expireScheduledClasses(liveClasses);
-    const refreshedLiveClasses = await LiveClass.find()
+    const refreshedLiveClasses = await LiveClass.find({ archivedAt: { $exists: false } })
       .populate({ path: 'batch', select: 'name course', populate: { path: 'course', select: 'title' } })
       .populate('instructor', 'name username')
       .sort({ scheduledAt: -1 });
@@ -227,6 +177,11 @@ export const updateLiveClass = async (req: AuthRequest, res: Response): Promise<
       return;
     }
 
+    if (existing.archivedAt || existing.status !== 'scheduled') {
+      res.status(409).json({ success: false, message: 'Only active scheduled classes can be edited' });
+      return;
+    }
+
     const allowedUpdates: Partial<{
       batch: string;
       classNumber: string;
@@ -238,7 +193,18 @@ export const updateLiveClass = async (req: AuthRequest, res: Response): Promise<
       status: 'scheduled' | 'live';
     }> = {};
 
-    if (req.body.batch !== undefined) allowedUpdates.batch = req.body.batch;
+    if (req.body.batch !== undefined) {
+      if (!mongoose.isValidObjectId(req.body.batch) || !await Batch.exists({ _id: req.body.batch, isActive: true })) {
+        res.status(400).json({ success: false, message: 'An active batch is required' });
+        return;
+      }
+      if (String(existing.batch) !== req.body.batch &&
+          (await Attendance.exists({ liveClass: existing._id }) || existing.zoomRegistrationEnabled)) {
+        res.status(409).json({ success: false, message: 'Create a new class to change the batch for this meeting' });
+        return;
+      }
+      allowedUpdates.batch = req.body.batch;
+    }
     if (req.body.classNumber !== undefined) allowedUpdates.classNumber = req.body.classNumber;
     if (req.body.topic !== undefined) allowedUpdates.topic = req.body.topic;
     if (req.body.scheduledAt !== undefined) {
@@ -251,10 +217,6 @@ export const updateLiveClass = async (req: AuthRequest, res: Response): Promise<
     }
     if (req.body.duration !== undefined) allowedUpdates.duration = Number(req.body.duration) || existing.duration;
     if (req.body.instructor !== undefined) allowedUpdates.instructor = req.body.instructor || null;
-    if (existing.status === 'ended' && (req.body.scheduledAt !== undefined || req.body.duration !== undefined)) {
-      allowedUpdates.status = 'scheduled';
-    }
-
     if (existing.zoomMeetingId) {
       await updateZoomMeeting(existing.zoomMeetingId, {
         topic: `${allowedUpdates.classNumber || existing.classNumber} - ${allowedUpdates.topic || existing.topic}`,
@@ -265,7 +227,7 @@ export const updateLiveClass = async (req: AuthRequest, res: Response): Promise<
       allowedUpdates.meetingLink = req.body.meetingLink;
     }
 
-    const cls = await LiveClass.findByIdAndUpdate(req.params.id, allowedUpdates, { new: true });
+    const cls = await LiveClass.findOneAndUpdate({ _id: existing._id, status: 'scheduled', archivedAt: { $exists: false }, updatedAt: existing.updatedAt }, allowedUpdates, { new: true });
     if (!cls) {
       res.status(404).json({ success: false, message: 'Live class not found' });
       return;
@@ -285,8 +247,13 @@ export const startLiveClass = async (req: AuthRequest, res: Response): Promise<v
       return;
     }
 
-    if (cls.status === 'ended') {
+    if (cls.archivedAt || cls.status === 'ended' || isCancelledClass(cls)) {
       res.status(400).json({ success: false, message: 'This class has already ended' });
+      return;
+    }
+
+    if (!await Batch.exists({ _id: cls.batch, isActive: true })) {
+      res.status(409).json({ success: false, message: 'This batch is inactive' });
       return;
     }
 
@@ -296,13 +263,17 @@ export const startLiveClass = async (req: AuthRequest, res: Response): Promise<v
       return;
     }
 
-    cls.status = 'live';
-    cls.startedAt = cls.startedAt || new Date();
-    cls.endedAt = undefined;
-    await cls.save();
-    await syncRecordedLectureForLiveClass(cls);
-
-    res.json({ success: true, liveClass: cls });
+    const started = await LiveClass.findOneAndUpdate(
+      { _id: cls._id, status: cls.status, archivedAt: { $exists: false }, updatedAt: cls.updatedAt },
+      { $set: { status: 'live', startedAt: cls.startedAt ?? new Date() }, $unset: { endedAt: 1 } },
+      { new: true }
+    );
+    if (!started) {
+      res.status(409).json({ success: false, message: 'Class changed while starting. Reload and retry.' });
+      return;
+    }
+    await syncRecordedLectureForLiveClass(started);
+    res.json({ success: true, liveClass: started });
   } catch (err) {
     sendLiveClassError(res, err, 'Unable to start live class. Please try again.');
   }
@@ -386,148 +357,16 @@ export const deleteLiveClass = async (req: AuthRequest, res: Response): Promise<
       return;
     }
 
-    let warning: string | undefined;
-    if (cls.zoomMeetingId) {
-      try {
-        await deleteZoomMeeting(cls.zoomMeetingId);
-      } catch (err) {
-        warning = getErrorMessage(err, 'The Zoom meeting could not be deleted.');
-        console.warn(`Zoom cleanup failed for live class ${cls._id}: ${warning}`);
-      }
+    if (!await archiveLiveClass(String(cls._id))) {
+      res.status(409).json({ success: false, message: 'End the class before archiving it' });
+      return;
     }
-
-    await cls.deleteOne();
-    await deleteRecordedLectureForLiveClass(String(cls._id));
-    res.json({
-      success: true,
-      message: warning ? 'Live class deleted from LMS. Zoom cleanup needs attention.' : 'Live class deleted',
-      warning,
-    });
+    res.json({ success: true, message: 'Class archived. Attendance and recordings were preserved.' });
   } catch (err) {
     sendLiveClassError(res, err, 'Unable to delete live class. Please try again.');
   }
 };
 
-// Student joins — mark as present
-// export const autoMarkAbsent = async (
-//   liveClassId: string
-// ): Promise<void> => {
-//   const cls = await LiveClass.findById(liveClassId);
-
-//   if (!cls) return;
-
-//   const batch = await Batch.findById(cls.batch)
-//     .populate('students', '_id isActive');
-
-//   if (batch) {
-//     const students = batch.students as unknown as Array<{
-//       _id: mongoose.Types.ObjectId;
-//       isActive?: boolean;
-//     } | null>;
-
-//     for (const student of students) {
-//       if (!student || student.isActive !== true) continue;
-
-//       await ensureAbsentAttendance(
-//         String(cls._id),
-//         String(student._id),
-//         String(cls.batch)
-//       );
-//     }
-//   }
-
-//   await LiveClass.updateOne(
-//     {
-//       _id: cls._id,
-//       status: { $ne: 'ended' },
-//     },
-//     {
-//       $set: {
-//         status: 'ended',
-//         endedAt: new Date(),
-//       },
-//     }
-//   );
-// };
-
-// Student joins a class; attendance is not credited on click.
-// export const markAttend = async (
-//   req: AuthRequest,
-//   res: Response
-// ): Promise<void> => {
-//   try {
-//     const { id } = req.params;
-//     const studentId = req.user!.id;
-
-//     if (!mongoose.isValidObjectId(id)) {
-//       res.status(400).json({
-//         success: false,
-//         message: 'Invalid class ID',
-//       });
-//       return;
-//     }
-
-//     const cls = await LiveClass.findById(id);
-
-//     if (!cls) {
-//       res.status(404).json({
-//         success: false,
-//         message: 'Live class not found',
-//       });
-//       return;
-//     }
-
-//     const enrolled = await Batch.exists({
-//       _id: cls.batch,
-//       students: studentId,
-//       isActive: true,
-//     });
-
-//     if (!enrolled) {
-//       res.status(403).json({
-//         success: false,
-//         message: 'You are not enrolled in this class',
-//       });
-//       return;
-//     }
-
-//     if (
-//       cls.status === 'ended' ||
-//       isExpiredScheduledClass(cls)
-//     ) {
-//       res.status(400).json({
-//         success: false,
-//         message: 'This class has already finished',
-//       });
-//       return;
-//     }
-
-//     if (!cls.meetingLink) {
-//       res.status(409).json({
-//         success: false,
-//         message: 'Meeting link is not available',
-//       });
-//       return;
-//     }
-
-//     const attendance = await Attendance.findOne({
-//       liveClass: cls._id,
-//       student: studentId,
-//     });
-
-//     res.json({
-//       success: true,
-//       meetingLink: cls.meetingLink,
-//       attendance,
-//     });
-//   } catch (err) {
-//     sendLiveClassError(
-//       res,
-//       err,
-//       'Unable to join this class. Please try again.'
-//     );
-//   }
-// };
 export const markAttend = async (
   req: AuthRequest,
   res: Response
@@ -580,7 +419,7 @@ export const markAttend = async (
       _id: studentId,
       role: 'student',
       isActive: true,
-    }).select('_id');
+    }).select('_id name email');
 
     if (!student) {
       res.status(403).json({
@@ -591,7 +430,7 @@ export const markAttend = async (
     }
 
     if (
-      cls.status === 'ended' ||
+      cls.archivedAt || cls.status === 'ended' || isCancelledClass(cls) ||
       isExpiredScheduledClass(cls)
     ) {
       res.status(400).json({
@@ -614,11 +453,16 @@ export const markAttend = async (
       student: studentId,
     });
 
-    res.json({
-      success: true,
-      meetingLink: cls.meetingLink,
-      attendance,
-    });
+    const link = await getStudentZoomLink(cls, student);
+    let meetingLink: URL;
+    try {
+      meetingLink = new URL(link.trim());
+      if (meetingLink.protocol !== 'https:' || meetingLink.username || meetingLink.password) throw new Error();
+    } catch {
+      res.status(409).json({ success: false, message: 'The class meeting link is invalid. Ask staff to check the link.' });
+      return;
+    }
+    res.set('Cache-Control', 'private, no-store').json({ success: true, meetingLink: meetingLink.href, attendance });
   } catch (err) {
     sendLiveClassError(
       res,
@@ -645,7 +489,10 @@ export const getStudentAttendance = async (req: AuthRequest, res: Response): Pro
     const attendance = await Attendance.find({ student: studentId })
       .populate('liveClass', 'classNumber topic scheduledAt')
       .sort({ createdAt: -1 });
-    res.json({ success: true, attendance });
+    const scope = await loadStudentAttendance(studentId);
+    res.set('Cache-Control', 'private, no-store').json({
+      success: true, attendance, summary: scope.summary, classes: scope.rows.map(publicAttendanceRow),
+    });
   } catch (err) {
     sendLiveClassError(res, err, 'Unable to load attendance. Please try again.');
   }
@@ -663,7 +510,7 @@ export const autoMarkAbsent = async (
 
   const cls = await LiveClass.findById(liveClassId);
 
-  if (!cls || cls.status === 'ended') {
+  if (!cls || cls.archivedAt || cls.status === 'ended' || isCancelledClass(cls)) {
     return;
   }
 
@@ -708,6 +555,7 @@ export const autoMarkAbsent = async (
       status: cls.status,
       scheduledAt: cls.scheduledAt,
       duration: cls.duration,
+      archivedAt: { $exists: false },
     },
     {
       $set: {

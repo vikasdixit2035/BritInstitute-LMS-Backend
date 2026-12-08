@@ -1,3 +1,6 @@
+import { archiveLiveClass } from '../services/attendanceArchive.service';
+import { ZoomRegistration } from '../models/ZoomRegistration.model';
+import { config } from '../config/env';
 import mongoose from 'mongoose';
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth.middleware';
@@ -5,8 +8,8 @@ import { Batch } from '../models/Batch.model';
 import { Course } from '../models/Course.model';
 import { Curriculum } from '../models/Curriculum.model';
 import { LiveClass } from '../models/LiveClass.model';
-import { createZoomMeeting, deleteZoomMeeting, updateZoomMeeting, ZoomApiError } from '../services/zoom.service';
-import { deleteRecordedLectureForLiveClass, syncRecordedLectureForLiveClass } from '../services/recordedLectureSync.service';
+import { createZoomMeeting, updateZoomMeeting, ZoomApiError } from '../services/zoom.service';
+import { syncRecordedLectureForLiveClass } from '../services/recordedLectureSync.service';
 import { parseUkDateTime } from '../utils/ukTime';
 
 const getObjectId = (value: any) => new mongoose.Types.ObjectId(value?._id || value);
@@ -120,23 +123,12 @@ const getLinkedLiveClassIds = (modules: any[]) =>
       .map((id: mongoose.Types.ObjectId | string) => id.toString())
   );
 
-const deleteLinkedLiveClasses = async (ids: string[]) => {
-  if (!ids.length) return;
-
-  const liveClasses = await LiveClass.find({ _id: { $in: ids } });
-  for (const liveClass of liveClasses) {
-    if (liveClass.zoomMeetingId) {
-      try {
-        await deleteZoomMeeting(liveClass.zoomMeetingId);
-      } catch (error) {
-        const message = getErrorMessage(error, 'The Zoom meeting could not be deleted.');
-        console.warn(`Zoom cleanup failed for curriculum live class ${liveClass._id}: ${message}`);
-      }
+const archiveLinkedLiveClasses = async (ids: string[]) => {
+  for (const id of ids) {
+    if (!await archiveLiveClass(id) && await LiveClass.exists({ _id: id })) {
+      throw new Error('End running classes before removing them from the curriculum');
     }
   }
-
-  await LiveClass.deleteMany({ _id: { $in: ids } });
-  await Promise.all(ids.map((id) => deleteRecordedLectureForLiveClass(id)));
 };
 
 const cloneTemplateToBatch = async (template: any, batchId: string, batchCourse: mongoose.Types.ObjectId) => {
@@ -177,6 +169,7 @@ const getOrCreateBatchCurriculum = async (batchId: string) => {
 };
 
 const syncLiveClassesForCurriculum = async (curriculum: any, modules: any[], adminId: string, batchId: string) => {
+  if (!await Batch.exists({ _id: batchId, isActive: true })) throw new Error('This batch is inactive');
   const previousLinkedIds = getLinkedLiveClassIds(curriculum.modules || []);
   const nextLinkedIds = new Set<string>();
   let classCounter = 1;
@@ -189,12 +182,7 @@ const syncLiveClassesForCurriculum = async (curriculum: any, modules: any[], adm
       const instructor = topic.instructor || null;
 
       if (topic.liveClassId && !topic.scheduledAt) {
-        const liveClass = await LiveClass.findById(topic.liveClassId);
-        if (liveClass?.zoomMeetingId) {
-          await deleteZoomMeeting(liveClass.zoomMeetingId);
-        }
-        await liveClass?.deleteOne();
-        await deleteRecordedLectureForLiveClass(String(topic.liveClassId));
+        await archiveLinkedLiveClasses([String(topic.liveClassId)]);
         delete topic.liveClassId;
         topic.meetingLink = '';
       }
@@ -204,10 +192,21 @@ const syncLiveClassesForCurriculum = async (curriculum: any, modules: any[], adm
         if (!scheduledAt) continue;
         const zoomTopic = `Class ${classCounter} - ${title}`;
         const existingLiveClass = topic.liveClassId ? await LiveClass.findById(topic.liveClassId) : null;
+        if (existingLiveClass?.archivedAt) {
+          throw new Error('Select a new class for an archived curriculum slot');
+        }
+        if (existingLiveClass && existingLiveClass.status !== 'scheduled') {
+          topic.scheduledAt = existingLiveClass.scheduledAt;
+          topic.meetingLink = existingLiveClass.meetingLink;
+          nextLinkedIds.add(String(existingLiveClass._id));
+          classCounter++;
+          continue;
+        }
         let meetingLink = manualMeetingLink || existingLiveClass?.meetingLink || '';
         let zoomMeetingId = existingLiveClass?.zoomMeetingId;
         let zoomMeetingUuid = existingLiveClass?.zoomMeetingUuid;
         let zoomStartUrl = existingLiveClass?.zoomStartUrl;
+        let zoomRegistrationEnabled = existingLiveClass?.zoomRegistrationEnabled;
 
         if (existingLiveClass?.zoomMeetingId) {
           try {
@@ -220,13 +219,18 @@ const syncLiveClassesForCurriculum = async (curriculum: any, modules: any[], adm
             const meetingMissing = error instanceof ZoomApiError
               && (error.status === 404 || /meeting does not exist/i.test(error.message));
             if (!meetingMissing) throw error;
+            if (await ZoomRegistration.exists({ liveClass: existingLiveClass._id })) {
+              throw new Error('Create a new class to replace a Zoom meeting with student registrations');
+            }
 
             if (manualMeetingLink) {
               zoomMeetingId = undefined;
               zoomMeetingUuid = undefined;
               zoomStartUrl = undefined;
+              zoomRegistrationEnabled = false;
             } else {
               const replacementMeeting = await createZoomMeeting({
+                requireRegistration: config.zoom.registrationEnabled,
                 topic: zoomTopic,
                 startTime: scheduledAt,
                 duration,
@@ -235,10 +239,12 @@ const syncLiveClassesForCurriculum = async (curriculum: any, modules: any[], adm
               zoomMeetingId = String(replacementMeeting.id);
               zoomMeetingUuid = replacementMeeting.uuid;
               zoomStartUrl = replacementMeeting.start_url;
+              zoomRegistrationEnabled = config.zoom.registrationEnabled;
             }
           }
         } else if (!manualMeetingLink) {
           const zoomMeeting = await createZoomMeeting({
+            requireRegistration: config.zoom.registrationEnabled,
             topic: zoomTopic,
             startTime: scheduledAt,
             duration,
@@ -247,6 +253,7 @@ const syncLiveClassesForCurriculum = async (curriculum: any, modules: any[], adm
           zoomMeetingId = String(zoomMeeting.id);
           zoomMeetingUuid = zoomMeeting.uuid;
           zoomStartUrl = zoomMeeting.start_url;
+          zoomRegistrationEnabled = config.zoom.registrationEnabled;
         }
 
         const payload = {
@@ -257,16 +264,25 @@ const syncLiveClassesForCurriculum = async (curriculum: any, modules: any[], adm
           zoomMeetingId,
           zoomMeetingUuid,
           zoomStartUrl,
+          zoomRegistrationEnabled,
           scheduledAt,
           duration,
           instructor,
-          status: existingLiveClass?.status === 'live' ? 'live' : 'scheduled',
+          status: 'scheduled',
           createdBy: adminId,
         };
 
         if (existingLiveClass) {
-          const updatedLiveClass = await LiveClass.findByIdAndUpdate(topic.liveClassId, payload, { new: true });
-          if (updatedLiveClass) await syncRecordedLectureForLiveClass(updatedLiveClass);
+          const updatedLiveClass = await LiveClass.findOneAndUpdate(
+            { _id: existingLiveClass._id, status: 'scheduled', archivedAt: { $exists: false }, updatedAt: existingLiveClass.updatedAt },
+            {
+              $set: payload,
+              ...(!zoomMeetingId ? { $unset: { zoomMeetingId: 1, zoomMeetingUuid: 1, zoomStartUrl: 1 } } : {}),
+            },
+            { new: true }
+          );
+          if (!updatedLiveClass) throw new Error('Class changed while saving. Reload the curriculum and retry.');
+          await syncRecordedLectureForLiveClass(updatedLiveClass);
         } else {
           const liveClass = await LiveClass.create(payload);
           await syncRecordedLectureForLiveClass(liveClass);
@@ -283,7 +299,7 @@ const syncLiveClassesForCurriculum = async (curriculum: any, modules: any[], adm
   }
 
   const staleIds = previousLinkedIds.filter((id) => !nextLinkedIds.has(id));
-  await deleteLinkedLiveClasses(staleIds);
+  await archiveLinkedLiveClasses(staleIds);
 };
 
 export const getDefaultCurriculums = async (_req: AuthRequest, res: Response): Promise<void> => {
@@ -495,7 +511,7 @@ export const assignCurriculumToBatch = async (req: AuthRequest, res: Response): 
 
     if (existingBatchCurriculum) {
       const linkedIds = getLinkedLiveClassIds(existingBatchCurriculum.modules || []);
-      await deleteLinkedLiveClasses(linkedIds);
+      await archiveLinkedLiveClasses(linkedIds);
 
       existingBatchCurriculum.title = template.title;
       existingBatchCurriculum.course = getObjectId(batch.course);

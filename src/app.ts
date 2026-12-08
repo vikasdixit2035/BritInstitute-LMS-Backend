@@ -2,7 +2,7 @@ import express, { Application, Request, Response } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import morgan from 'morgan';
-import { config } from './config/env';
+import { config, validateRuntimeConfig } from './config/env';
 import { connectDB } from './config/db';
 import authRoutes from './routes/auth.routes';
 import adminRoutes from './routes/admin.routes';
@@ -80,6 +80,7 @@ app.use((_req: Request, res: Response) => {
 
 // ─── Start ────────────────────────────────────────────────────────────────────
 const start = async (): Promise<void> => {
+  validateRuntimeConfig();
   await connectDB();
   startAttendanceJob();
   startBookingEmailJob();

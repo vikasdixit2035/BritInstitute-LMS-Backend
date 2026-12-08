@@ -1,563 +1,238 @@
+import { randomUUID } from 'node:crypto';
 
-import { ZoomIdentity } from '../models/ZoomIdentity.model';
-import { LiveClass } from '../models/LiveClass.model';
 import { Attendance } from '../models/Attendance.model';
-import { Batch } from '../models/Batch.model';
+import { ILiveClass, LiveClass } from '../models/LiveClass.model';
 import { User } from '../models/User.model';
+import { ZoomIdentity } from '../models/ZoomIdentity.model';
 import { ZoomRegistration } from '../models/ZoomRegistration.model';
-import { getZoomPastParticipants } from './zoom.service';
+import { getAttendanceRoster } from './attendanceRoster.service';
+import { recoverZoomOccurrence } from './zoomOccurrence.service';
+import { getZoomPastParticipants, ZoomApiError, ZoomPastParticipant } from './zoom.service';
 
+export const normalizeZoomName = (value?: string): string =>
+  String(value ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
 
-// Normalize email address
-const normalizeEmail = (email?: string): string =>
-  String(email || '')
-    .trim()
-    .toLowerCase();
+export const normalizeZoomEmail = (value?: string): string =>
+  String(value ?? '').trim().toLowerCase();
 
+type VerifiedIdentity = { student: unknown; zoomName: string; normalizedEmail?: string };
+type Registration = { student: unknown; zoomRegistrantId: string };
 
-// Normalize Zoom participant name
-const normalizeName = (name?: string): string =>
-  String(name || '')
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, ' ');
+export const matchZoomParticipants = (
+  participants: ZoomPastParticipant[],
+  roster: Set<string>,
+  registrations: Registration[],
+  identities: VerifiedIdentity[],
+  uniqueEmails: Set<string>
+) => {
+  const registrationsById = new Map(registrations.map(row => [row.zoomRegistrantId, String(row.student)]));
+  const names = new Map<string, Set<string>>();
+  const emails = new Map<string, Set<string>>();
+  const verifiedEmailsByStudent = new Map<string, Set<string>>();
+  const add = (index: Map<string, Set<string>>, key: string, id: string) => {
+    if (!key) return;
+    const ids = index.get(key) ?? new Set<string>();
+    ids.add(id);
+    index.set(key, ids);
+  };
 
-
-// Sync attendance for a single live class
-export const syncZoomAttendanceForLiveClass = async (
-  liveClassId: string
-): Promise<boolean> => {
-
-  const cls = await LiveClass.findById(liveClassId);
-
-  if (!cls || cls.status !== 'ended') {
-    return false;
-  }
-
-  if (cls.zoomAttendanceSyncStatus === 'completed') {
-    return true;
-  }
-
-  if (!cls.zoomMeetingUuid) {
-    console.warn(
-      `[Zoom Attendance] Missing UUID: ${liveClassId}`
-    );
-
-    return false;
-  }
-
-
-  // Save last sync attempt
-  await LiveClass.findByIdAndUpdate(cls._id, {
-    $set: {
-      zoomAttendanceLastAttemptAt: new Date(),
-    },
-  });
-
-
-  // Fetch actual Zoom participants
-  const participants = await getZoomPastParticipants(
-    cls.zoomMeetingUuid
-  );
-
-  if (!participants.length) {
-    console.warn(
-      `[Zoom Attendance] Empty participant report: ${liveClassId}`
-    );
-
-    return false;
-  }
-
-
-  // Fetch batch
-  const batch = await Batch.findById(cls.batch);
-
-
-  // Fetch historical attendance
-  const existingAttendance = await Attendance.find({
-    liveClass: cls._id,
-  });
-
-
-  // Fetch Zoom registrations
-  const registrations = await ZoomRegistration.find({
-    liveClass: cls._id,
-  });
-
-
-  // Fetch admin-verified Zoom identities
-  const verifiedIdentities = await ZoomIdentity.find({
-    batch: cls.batch,
-
-    isVerified: true,
-
-    verifiedBy: {
-      $exists: true,
-      $ne: null,
-    },
-
-    verifiedAt: {
-      $exists: true,
-      $ne: null,
-    },
-  });
-
-
-  // Include current students and historical records
-  const studentIds = new Set<string>([
-    ...(batch?.students || []).map(
-      id => String(id)
-    ),
-
-    ...existingAttendance.map(
-      att => String(att.student)
-    ),
-
-    ...registrations.map(
-      reg => String(reg.student)
-    ),
-  ]);
-
-  if (!studentIds.size) {
-    console.warn(
-      `[Zoom Attendance] No students found: ${liveClassId}`
-    );
-
-    return false;
-  }
-
-
-  // Fetch eligible students
-  const students = await User.find({
-    _id: {
-      $in: Array.from(studentIds),
-    },
-
-    role: 'student',
-
-  }).select('_id email name');
-
-
-  // Fetch all LMS students to check email uniqueness
-  const allStudents = await User.find({
-    role: 'student',
-  }).select('_id email');
-
-
-  const emailMap = new Map<string, string>();
-
-  const duplicateEmails = new Set<string>();
-
-
-  for (const student of allStudents) {
-
-    const email = normalizeEmail(student.email);
-
-    if (!email) continue;
-
-    if (emailMap.has(email)) {
-
-      duplicateEmails.add(email);
-
-    } else {
-
-      emailMap.set(
-        email,
-        String(student._id)
-      );
-
+  for (const identity of identities) {
+    add(names, normalizeZoomName(identity.zoomName), String(identity.student));
+    const email = normalizeZoomEmail(identity.normalizedEmail);
+    if (uniqueEmails.has(email)) {
+      add(emails, email, String(identity.student));
+      add(verifiedEmailsByStudent, String(identity.student), email);
     }
   }
 
-
-  // Zoom registration mapping
-  const registrationMap = new Map<string, string>();
-
-  for (const registration of registrations) {
-
-    registrationMap.set(
-      registration.zoomRegistrantId,
-      String(registration.student)
-    );
-
+  // Two different report identities using the same display name require review.
+  const participantsByName = new Map<string, Set<string>>();
+  for (const [index, row] of participants.entries()) {
+    if (!row) continue;
+    const identity = row.registrant_id || normalizeZoomEmail(row.user_email) || row.user_id || row.id;
+    add(participantsByName, normalizeZoomName(row.name), identity || `unidentified:${index}`);
   }
 
-
-  // Admin-verified Zoom name mapping
-  const identityMap = new Map<string, string>();
-
-  const duplicateNames = new Set<string>();
-
-  for (const identity of verifiedIdentities) {
-
-    const name = normalizeName(identity.zoomName);
-
-    const studentId = String(identity.student);
-
-    if (!name) continue;
-
-    if (
-      identityMap.has(name) &&
-      identityMap.get(name) !== studentId
-    ) {
-      duplicateNames.add(name);
+  const present = new Set<string>();
+  const review = new Map<string, { name: string; reason: string }>();
+  for (const row of participants) {
+    if (!row || !Number.isFinite(Number(row.duration)) || Number(row.duration) <= 0) continue;
+    const name = normalizeZoomName(row.name);
+    const email = normalizeZoomEmail(row.user_email);
+    const registrant = row.registrant_id && registrationsById.get(row.registrant_id);
+    const emailIds = emails.get(email) ?? new Set<string>();
+    const nameIds = names.get(name) ?? new Set<string>();
+    const trusted = new Set([...emailIds, ...(registrant ? [registrant] : [])]);
+    const candidates = trusted.size ? trusted : nameIds;
+    const student = candidates.size === 1 ? candidates.values().next().value : undefined;
+    const conflicts = trusted.size > 1 || (student && nameIds.size === 1 && !nameIds.has(student));
+    const verifiedEmails = student ? verifiedEmailsByStudent.get(student) : undefined;
+    const ambiguousName = !trusted.size && (nameIds.size > 1 || (participantsByName.get(name)?.size ?? 0) > 1 ||
+      (email && verifiedEmails && !verifiedEmails.has(email)));
+    if (!conflicts && !ambiguousName && student && roster.has(student)) {
+      present.add(student);
       continue;
     }
 
-    identityMap.set(name, studentId);
+    const reason = conflicts || ambiguousName ? 'ambiguous_identity' : 'unmatched_identity';
+    const label = String(row.name || 'Unknown participant').slice(0, 120);
+    if (review.size < 100) review.set(JSON.stringify([label, reason]), { name: label, reason });
   }
-
-
-  // Verified present students
-  const presentStudents = new Set<string>();
-
-
-  // Unmatched Zoom participants
-  const unmatchedParticipants = new Set<string>();
-
-
-  // Match Zoom participants with LMS students
-  for (const participant of participants) {
-
-    const duration = Number(
-      participant.duration || 0
-    );
-
-    if (
-      !Number.isFinite(duration) ||
-      duration <= 0
-    ) {
-      continue;
-    }
-
-
-    const email = normalizeEmail(
-      participant.user_email
-    );
-
-    const zoomName = normalizeName(
-      participant.name
-    );
-
-
-    // Priority 1: Zoom registration ID
-    const registeredStudent = participant.registrant_id
-
-      ? registrationMap.get(
-          participant.registrant_id
-        )
-
-      : undefined;
-
-
-    // Priority 2: Unique email match
-    const emailStudent =
-      email && !duplicateEmails.has(email)
-
-        ? emailMap.get(email)
-
-        : undefined;
-
-
-    // Priority 3: Admin-verified Zoom name mapping
-    const mappedStudent =
-      zoomName && !duplicateNames.has(zoomName)
-
-        ? identityMap.get(zoomName)
-
-        : undefined;
-
-
-    // Detect conflicting identities
-    const matchedIds = new Set(
-      [
-        registeredStudent,
-        emailStudent,
-        mappedStudent,
-      ].filter(Boolean)
-    );
-
-
-    if (matchedIds.size > 1) {
-
-      unmatchedParticipants.add(
-        participant.name || 'Unknown'
-      );
-
-      console.warn(
-        `[Zoom Attendance] Conflicting identity in class ${cls._id}`
-      );
-
-      continue;
-    }
-
-
-    // Select matched student
-    const studentId =
-      registeredStudent ||
-      emailStudent ||
-      mappedStudent;
-
-
-    // Verify student belongs to the eligible records
-    if (
-      studentId &&
-      studentIds.has(studentId)
-    ) {
-
-      presentStudents.add(studentId);
-
-    } else {
-
-      unmatchedParticipants.add(
-        participant.name || 'Unknown'
-      );
-
-    }
-  }
-
-
-  // Save verified live attendance
-  for (const student of students) {
-
-    const studentId = String(student._id);
-
-    if (!presentStudents.has(studentId)) {
-      continue;
-    }
-
-
-    const filter = {
-      liveClass: cls._id,
-      student: student._id,
-    };
-
-
-    // Create attendance if record does not exist
-    try {
-
-      await Attendance.updateOne(
-        filter,
-        {
-          $setOnInsert: {
-            batch: cls.batch,
-            status: 'present',
-            attendanceSource: 'live',
-            isManualOverride: false,
-            markedAt: new Date(),
-          },
-        },
-        {
-          upsert: true,
-        }
-      );
-
-    } catch (error) {
-
-      // Handle concurrent insert safely
-      const dbError = error as {
-        code?: number;
-      };
-
-      if (dbError.code !== 11000) {
-        throw error;
-      }
-    }
-
-
-    // Update existing absent or legacy attendance
-    // Preserve manual attendance overrides
-    await Attendance.updateOne(
-      {
-        ...filter,
-
-        isManualOverride: {
-          $ne: true,
-        },
-
-        $or: [
-          {
-            status: {
-              $ne: 'present',
-            },
-          },
-          {
-            attendanceSource: {
-              $ne: 'live',
-            },
-          },
-        ],
-      },
-
-      {
-        $set: {
-          status: 'present',
-          attendanceSource: 'live',
-          markedAt: new Date(),
-        },
-      }
-    );
-  }
-
-
-  // Fetch resolved attendance records
-  const verifiedRecords = await Attendance.find({
-    liveClass: cls._id,
-
-    $or: [
-      {
-        isManualOverride: true,
-      },
-      {
-        status: 'present',
-        attendanceSource: 'live',
-      },
-    ],
-
-  }).select('student');
-
-
-  const resolvedStudents = new Set(
-    verifiedRecords.map(
-      att => String(att.student)
-    )
-  );
-
-
-  // Check unresolved learners
-  const unresolvedStudents = Array.from(
-    studentIds
-  ).filter(
-    id => !resolvedStudents.has(id)
-  );
-
-
-
-  // Unresolved learners remain pending until verified.
-  // An unmatched-free participant report alone cannot prove absence.
-  const allResolved =
-    unresolvedStudents.length === 0;
-
-
-  // Complete sync only when all eligible
-  // student records have been resolved
-  if (allResolved) {
-
-    await LiveClass.findByIdAndUpdate(
-      cls._id,
-
-      {
-        $set: {
-          zoomAttendanceSyncStatus: 'completed',
-        },
-      }
-    );
-
-  }
-
-
-  // Attendance sync summary
-  console.log(
-    `[Zoom Attendance] ${cls.classNumber} | ` +
-    `Participants: ${participants.length} | ` +
-    `Verified present: ${presentStudents.size} | ` +
-    `Resolved: ${resolvedStudents.size} | ` +
-    `Unresolved: ${unresolvedStudents.length} | ` +
-    `Sync: ${allResolved ? 'completed' : 'pending'}`
-  );
-
-
-  if (unmatchedParticipants.size > 0) {
-
-    console.log(
-      `[Zoom Attendance] Unmatched participant names: ` +
-      `${unmatchedParticipants.size}`
-    );
-
-  }
-
-
-  return allResolved;
+  return { present, review: [...review.values()] };
 };
 
-
-
-// Automatically sync pending Zoom attendance
-export const syncPendingZoomAttendance = async () => {
-
-
-  // Retry after 15 minutes
-  const retryBefore = new Date(
-    Date.now() - 15 * 60 * 1000
-  );
-
-
-  const classes = await LiveClass.find({
-
-    status: 'ended',
-
-    zoomAttendanceSyncStatus: {
-      $ne: 'completed',
-    },
-
-    zoomMeetingUuid: {
-      $exists: true,
-      $nin: [null, ''],
-    },
-
-    $or: [
-
-      {
-        zoomAttendanceLastAttemptAt: {
-          $exists: false,
-        },
-      },
-
-      {
-        zoomAttendanceLastAttemptAt: {
-          $lt: retryBefore,
-        },
-      },
-
-    ],
-
-  })
-    .sort({
-      zoomAttendanceLastAttemptAt: 1,
-      scheduledAt: 1,
-    })
-    .limit(20);
-
-
-  let completed = 0;
-
-
-  for (const cls of classes) {
-
-    try {
-
-      const result =
-        await syncZoomAttendanceForLiveClass(
-          String(cls._id)
-        );
-
-      if (result) {
-        completed++;
-      }
-
-    } catch (error) {
-
-      console.error(
-        `[Zoom Attendance] Sync failed for ${cls._id}`,
-        error
-      );
-
-    }
+const creditPresence = async (cls: ILiveClass, student: string): Promise<void> => {
+  const key = { liveClass: cls._id, student };
+  try {
+    await Attendance.updateOne(key, {
+      $setOnInsert: { batch: cls.batch, status: 'present', attendanceSource: 'live', markedAt: new Date() },
+    }, { upsert: true });
+  } catch (error) {
+    if ((error as { code?: number }).code !== 11000) throw error;
   }
 
+  await Attendance.updateOne({
+    ...key,
+    isManualOverride: { $ne: true },
+    attendanceSource: { $ne: 'manual' },
+    $or: [{ status: { $ne: 'present' } }, { attendanceSource: { $ne: 'live' } }],
+  }, { $set: { status: 'present', attendanceSource: 'live', markedAt: new Date() } });
+};
 
-  return {
-    checked: classes.length,
-    completed,
+const getVerifiedEmailSet = async (identities: VerifiedIdentity[]) => {
+  const emails = [...new Set(identities.map(row => normalizeZoomEmail(row.normalizedEmail)).filter(Boolean))];
+  const users = await User.find({ role: 'student', email: { $in: emails } }).select('_id email').lean();
+  return new Set(emails.filter(email => {
+    const owners = users.filter(user => normalizeZoomEmail(user.email) === email);
+    return owners.length === 0 || (owners.length === 1 && identities
+      .filter(row => normalizeZoomEmail(row.normalizedEmail) === email)
+      .every(row => String(row.student) === String(owners[0]._id)));
+  }));
+};
+
+export const syncZoomAttendanceForLiveClass = async (id: string): Promise<boolean> => {
+  const now = new Date();
+  const leaseToken = randomUUID();
+  const claimed = await LiveClass.findOneAndUpdate({
+    _id: id,
+    status: { $in: ['live', 'ended'] },
+    zoomAttendanceSyncStatus: { $ne: 'completed' },
+    $and: [
+      { $or: [{ zoomAttendanceLeaseUntil: { $exists: false } }, { zoomAttendanceLeaseUntil: { $lte: now } }] },
+      { $or: [{ zoomAttendanceNextAttemptAt: { $exists: false } }, { zoomAttendanceNextAttemptAt: { $lte: now } }] },
+    ],
+  }, {
+    $set: {
+      zoomAttendanceSyncStatus: 'syncing',
+      zoomAttendanceLastAttemptAt: now,
+      zoomAttendanceLeaseToken: leaseToken,
+      zoomAttendanceLeaseUntil: new Date(+now + 5 * 60_000),
+    },
+    $inc: { zoomAttendanceAttempts: 1 },
+  }, { new: true });
+  if (!claimed) return false;
+
+  const ownsLease = { _id: id, zoomAttendanceLeaseToken: leaseToken, zoomAttendanceLeaseUntil: { $gt: new Date() } };
+  const finish = (status: 'completed' | 'failed' | 'review', reason?: string,
+    review?: ReturnType<typeof matchZoomParticipants>['review'], unresolved?: number, reviewRetryAt?: Date) => {
+    ownsLease.zoomAttendanceLeaseUntil.$gt = new Date();
+    return LiveClass.updateOne(ownsLease, {
+      $set: {
+        zoomAttendanceSyncStatus: status,
+        ...(reason ? { zoomAttendanceFailure: reason } : {}),
+        ...(status === 'failed' ? {
+          zoomAttendanceNextAttemptAt: new Date(Date.now() +
+            Math.min(24 * 60, 15 * 2 ** Math.min((claimed.zoomAttendanceAttempts ?? 1) - 1, 7)) * 60_000),
+        } : {}),
+        ...(reviewRetryAt ? { zoomAttendanceNextAttemptAt: reviewRetryAt } : {}),
+        ...(review ? { zoomAttendanceReview: review } : {}),
+        ...(unresolved !== undefined ? { zoomAttendanceUnresolvedCount: unresolved } : {}),
+      },
+      $unset: {
+        zoomAttendanceLeaseToken: 1,
+        zoomAttendanceLeaseUntil: 1,
+        ...(!reason ? { zoomAttendanceFailure: 1 } : {}),
+        ...(status !== 'failed' && !reviewRetryAt ? { zoomAttendanceNextAttemptAt: 1 } : {}),
+      },
+    });
   };
+
+  try {
+    // A completed report can be reviewed without repeatedly querying Zoom.
+    const cls = claimed.zoomOccurrenceVerifiedAt && claimed.zoomMeetingUuid && claimed.status === 'ended'
+      ? claimed : await recoverZoomOccurrence(claimed, leaseToken);
+    if (!cls?.zoomMeetingUuid) {
+      await finish(claimed.zoomMeetingId ? 'failed' : 'review',
+        claimed.zoomMeetingId ? 'occurrence_unavailable_or_ambiguous' : 'missing_meeting_id');
+      return false;
+    }
+
+    const participants = await getZoomPastParticipants(cls.zoomMeetingUuid);
+    if (!participants.length) {
+      await finish('failed', 'empty_participant_report');
+      return false;
+    }
+
+    const [roster, registrations, identities] = await Promise.all([
+      getAttendanceRoster(cls),
+      ZoomRegistration.find({ liveClass: cls._id, zoomMeetingId: cls.zoomMeetingId, zoomRegistrantId: { $not: /^pending:/ } }).lean(),
+      ZoomIdentity.find({ batch: cls.batch, isVerified: true, verifiedBy: { $ne: null }, verifiedAt: { $ne: null } }).lean(),
+    ]);
+    const students = await User.find({ _id: { $in: [...roster] }, role: 'student' }).select('_id').lean();
+    const eligible = new Set(students.map(row => String(row._id)));
+    const matched = matchZoomParticipants(participants, eligible, registrations, identities, await getVerifiedEmailSet(identities));
+
+    for (const student of matched.present) {
+      ownsLease.zoomAttendanceLeaseUntil.$gt = new Date();
+      if (!await LiveClass.exists({ ...ownsLease, zoomMeetingUuid: cls.zoomMeetingUuid })) return false;
+      await creditPresence(cls, student);
+    }
+
+    const confirmed = await Attendance.find({
+      liveClass: cls._id,
+      $or: [{ isManualOverride: true }, { attendanceSource: 'manual' }, { status: 'present', attendanceSource: 'live' }],
+    }).select('student').lean();
+    const resolved = new Set(confirmed.map(row => String(row.student)));
+    const unresolved = [...eligible].filter(student => !resolved.has(student)).length;
+    const completed = unresolved === 0 && eligible.size > 0;
+    const retryAt = !completed && cls.endedAt && Date.now() - +cls.endedAt < 60 * 60_000
+      ? new Date(Date.now() + 15 * 60_000) : undefined;
+    const result = await finish(completed ? 'completed' : 'review',
+      completed ? undefined : 'student_attendance_requires_review', matched.review, unresolved, retryAt);
+    return completed && result.modifiedCount === 1;
+  } catch (error) {
+    const reason = error instanceof ZoomApiError ? `zoom_http_${error.status}` :
+      error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name) ? 'zoom_timeout' : 'sync_request_failed';
+    await finish('failed', reason);
+    return false;
+  }
+};
+
+export const syncPendingZoomAttendance = async () => {
+  const now = new Date();
+  const classes = await LiveClass.find({
+    $or: [
+      { status: 'ended' },
+      {
+        status: 'live',
+        $or: [{ startedAt: { $lte: new Date(+now - 15 * 60_000) } }, { startedAt: null }],
+        $expr: { $lte: [{ $add: ['$scheduledAt', { $multiply: ['$duration', 60_000] }] }, now] },
+      },
+    ],
+    $and: [
+      { $or: [{ zoomAttendanceSyncStatus: { $nin: ['completed', 'review'] } },
+        { zoomAttendanceSyncStatus: 'review', zoomAttendanceNextAttemptAt: { $lte: now } }] },
+      { $or: [{ zoomAttendanceLeaseUntil: { $exists: false } }, { zoomAttendanceLeaseUntil: { $lte: now } }] },
+      { $or: [{ zoomAttendanceNextAttemptAt: { $exists: false } }, { zoomAttendanceNextAttemptAt: { $lte: now } }] },
+    ],
+  }).sort({ zoomAttendanceNextAttemptAt: 1, zoomAttendanceLastAttemptAt: 1 }).limit(20).select('_id');
+  let completed = 0;
+  for (const cls of classes) {
+    try {
+      if (await syncZoomAttendanceForLiveClass(String(cls._id))) completed++;
+    } catch {
+      console.error('[Zoom Attendance] Unable to persist sync state for class', String(cls._id));
+    }
+  }
+  return { checked: classes.length, completed };
 };

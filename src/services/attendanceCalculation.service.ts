@@ -1,0 +1,137 @@
+import type { IAttendance } from '../models/Attendance.model';
+import { attendanceScope, finishedForAttendance, isCancelledClass } from './attendanceScope.service';
+import { attendanceCreditSource, earnedRecordingClasses } from './recordedAttendance.service';
+
+interface ClassForAttendance {
+  _id: unknown;
+  batch: unknown;
+  status: string;
+  scheduledAt: Date;
+  endedAt?: Date;
+  archivedAt?: Date;
+  zoomAttendanceSyncStatus?: string;
+}
+
+type StoredAttendance = Pick<IAttendance,
+  'liveClass' | 'status' | 'attendanceSource' | 'isManualOverride' | 'markedAt' | 'manualMarkedAt' | 'updatedAt'>;
+export type LiveAttendanceStatus = 'present' | 'absent' | 'pending' | 'unresolved' | 'cancelled';
+
+interface AttendanceRow<C extends ClassForAttendance = ClassForAttendance, A extends StoredAttendance = StoredAttendance> {
+  classId: string;
+  cls: C;
+  record?: A;
+  liveStatus: LiveAttendanceStatus;
+  recorded: boolean;
+  creditSource: 'live' | 'recorded' | null;
+  completed: boolean;
+  upcoming: boolean;
+  cancelled: boolean;
+  manual: boolean;
+}
+
+const isManual = (row?: StoredAttendance) =>
+  row?.isManualOverride === true || row?.attendanceSource === 'manual';
+
+const evidenceRank = (row: StoredAttendance) =>
+  isManual(row) ? 3 : row.status === 'present' && row.attendanceSource === 'live' ? 2 : 1;
+
+const evidenceTime = (row: StoredAttendance) =>
+  +(row.manualMarkedAt ?? row.markedAt ?? row.updatedAt ?? 0);
+
+export const calculateAttendance = <C extends ClassForAttendance, A extends StoredAttendance>(
+  classes: C[],
+  records: A[],
+  earnedRecordingIds: ReadonlySet<string>,
+  datedClassIds: ReadonlySet<string>,
+  now = Date.now()
+) => {
+  const byClass = new Map<string, A>();
+  for (const record of records) {
+    const key = String(record.liveClass);
+    const previous = byClass.get(key);
+    if (!previous || evidenceRank(record) > evidenceRank(previous) ||
+        (evidenceRank(record) === evidenceRank(previous) && evidenceTime(record) > evidenceTime(previous))) {
+      byClass.set(key, record);
+    }
+  }
+
+  const uniqueClasses = new Map(classes.map(cls => [String(cls._id), cls]));
+  const rows = [...uniqueClasses.values()].map<AttendanceRow<C, A>>(cls => {
+    const classId = String(cls._id);
+    const record = byClass.get(classId);
+    const manual = isManual(record);
+    const cancelled = isCancelledClass(cls);
+    const completed = finishedForAttendance(cls, now);
+    const upcoming = !cancelled && +cls.scheduledAt > now;
+    let liveStatus: LiveAttendanceStatus = cancelled ? 'cancelled' : 'pending';
+    if (completed) {
+      if (record && manual) liveStatus = record.status;
+      else if (record?.status === 'present' && record.attendanceSource === 'live') liveStatus = 'present';
+      else if (record?.status === 'absent' && record.attendanceSource !== 'recorded' &&
+          cls.zoomAttendanceSyncStatus === 'completed' && datedClassIds.has(classId)) liveStatus = 'absent';
+      else if (!['pending', 'syncing', 'failed'].includes(cls.zoomAttendanceSyncStatus ?? '')) liveStatus = 'unresolved';
+    }
+    const recorded = completed && earnedRecordingIds.has(classId);
+    const creditSource = attendanceCreditSource(liveStatus === 'present', recorded);
+    return { classId, cls, record, liveStatus, recorded, creditSource, completed, upcoming, cancelled, manual };
+  });
+
+  return { rows, summary: summarizeAttendance(rows) };
+};
+
+export const summarizeAttendance = (rows: AttendanceRow[]) => {
+  const completed = rows.filter(row => row.completed);
+  const liveAttended = completed.filter(row => row.liveStatus === 'present').length;
+  const liveAbsent = completed.filter(row => row.liveStatus === 'absent').length;
+  const recordedAttended = completed.filter(row => row.recorded).length;
+  const recordedOnlyClasses = completed.filter(row => row.creditSource === 'recorded').length;
+  const coveredClasses = liveAttended + recordedOnlyClasses;
+  const verifiedLiveClasses = liveAttended + liveAbsent;
+  const percent = (numerator: number, denominator: number) =>
+    denominator ? Math.round(numerator / denominator * 100) : 0;
+  return {
+    totalClasses: rows.length,
+    finishedClasses: completed.length,
+    upcomingClasses: rows.filter(row => row.upcoming).length,
+    cancelledClasses: rows.filter(row => row.cancelled).length,
+    verifiedLiveClasses,
+    eligibleOverallClasses: completed.length,
+    liveAttended,
+    liveAbsent,
+    recordedAttended,
+    recordedOnlyClasses,
+    coveredClasses,
+    pendingClasses: completed.filter(row => row.liveStatus === 'pending').length,
+    unresolvedClasses: completed.filter(row => row.liveStatus === 'unresolved').length,
+    unverifiedUncoveredClasses: completed.filter(row => !row.creditSource &&
+      (row.liveStatus === 'pending' || row.liveStatus === 'unresolved')).length,
+    manualAttendanceCount: completed.filter(row => row.manual).length,
+    liveAttendancePercentage: percent(liveAttended, verifiedLiveClasses),
+    recordedAttendancePercentage: percent(recordedAttended, completed.length),
+    overallCoveragePercentage: percent(coveredClasses, completed.length),
+  };
+};
+
+export const attendanceMeetsCertificateRequirement = (summary: ReturnType<typeof summarizeAttendance>, threshold = 70) =>
+  summary.finishedClasses > 0 && summary.overallCoveragePercentage >= threshold && summary.unverifiedUncoveredClasses === 0;
+
+export const loadStudentAttendance = async (student: string) => {
+  const scope = await attendanceScope(student);
+  const calculated = calculateAttendance(
+    scope.classes, scope.attendanceRecords,
+    earnedRecordingClasses(scope.progressRecords, scope.historicalRecordings, scope.attendanceRecords),
+    scope.datedClassIds
+  );
+  return { ...scope, ...calculated };
+};
+
+export const publicAttendanceRow = (row: AttendanceRow) => ({
+  classId: row.classId,
+  batchId: String(row.cls.batch),
+  liveStatus: row.liveStatus,
+  recorded: row.recorded,
+  creditSource: row.creditSource,
+  completed: row.completed,
+  upcoming: row.upcoming,
+  cancelled: row.cancelled,
+});

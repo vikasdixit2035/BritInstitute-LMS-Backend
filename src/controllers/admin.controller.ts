@@ -246,11 +246,17 @@ export const updateUser = async (req: AuthRequest, res: Response): Promise<void>
 export const deleteUser = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const user = await User.findByIdAndDelete(id);
+    const user = await User.findById(id);
     if (!user) {
       res.status(404).json({ success: false, message: 'User not found' });
       return;
     }
+    if (user.role === 'student') {
+      await User.updateOne({ _id: user._id }, { $set: { isActive: false } });
+      res.json({ success: true, message: 'Student account deactivated. Attendance was preserved.' });
+      return;
+    }
+    await User.deleteOne({ _id: user._id, role: { $ne: 'student' } });
     res.json({ success: true, message: 'User deleted' });
   } catch (err) {
     const duplicateMessage = getDuplicateKeyMessage(err);

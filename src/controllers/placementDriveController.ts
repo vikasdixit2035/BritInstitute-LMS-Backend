@@ -1,3 +1,4 @@
+import { isValidObjectId } from 'mongoose';
 import { Response } from 'express';
 import PlacementDrive from '../models/PlacementDrive';
 import { User } from '../models/User.model';
@@ -80,13 +81,29 @@ export const saveMyPlacementProfile = async (req: AuthRequest, res: Response) =>
 // GET /api/placement-drive/resume/:id
 export const downloadPlacementResume = async (req: AuthRequest, res: Response) => {
   try {
-    const profile = await PlacementDrive.findById(req.params.id).select('+resumeData');
+    const user = req.user;
+    if (!user) return res.status(401).json({ message: 'Not authorized' });
+    if (!['student', 'admin', 'superadmin', 'teacher'].includes(user.role)) {
+      return res.status(403).json({ message: 'Access denied' });
+    }
+    if (!isValidObjectId(req.params.id)) {
+      return res.status(404).json({ message: 'Resume file not found in database' });
+    }
+
+    const profile = await PlacementDrive.findOne({
+      _id: req.params.id,
+      ...(user.role === 'student' ? { student: user.id } : {}),
+    }).select('+resumeData');
     if (!profile || !profile.resumeData) {
       return res.status(404).json({ message: 'Resume file not found in database' });
     }
 
-    res.setHeader('Content-Type', profile.resumeMimeType || 'application/pdf');
-    res.setHeader('Content-Disposition', `inline; filename="${profile.resumeFileName}"`);
+    res.attachment(profile.resumeFileName || 'resume');
+    res.set({
+      'Content-Type': 'application/octet-stream',
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
     res.send(profile.resumeData);
   } catch (error) {
     console.error('Error streaming resume from DB:', error);

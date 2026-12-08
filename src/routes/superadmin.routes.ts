@@ -1,3 +1,4 @@
+import { getZoomAttendanceReview, retryZoomAttendance, verifyZoomIdentity } from '../controllers/zoomAttendanceReview.controller';
 import { Router } from 'express';
 import { protect } from '../middleware/auth.middleware';
 import { superAdminOnly } from '../middleware/admin.middleware';
@@ -30,5 +31,9 @@ router.patch(
   '/students/:studentId/attendance/:liveClassId',
   updateManualAttendance
 );
+
+router.get('/live-classes/:id/attendance-review', getZoomAttendanceReview);
+router.post('/live-classes/:id/attendance-retry', retryZoomAttendance);
+router.put('/live-classes/:id/zoom-identity', verifyZoomIdentity);
 
 export default router;

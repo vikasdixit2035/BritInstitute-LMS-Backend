@@ -25,7 +25,11 @@ const ensureUserEmailIndex = async (): Promise<void> => {
 };
 
 export const connectDB = async (): Promise<void> => {
-  const conn = await mongoose.connect(config.mongoUri);
-  await ensureUserEmailIndex();
+  if (!config.mongoUri) throw new Error('MONGO_URI is required');
+  const production = config.nodeEnv === 'production';
+  const conn = await mongoose.connect(config.mongoUri, production ? { autoIndex: false, autoCreate: false } : {}).catch(() => {
+    throw new Error('MongoDB connection failed');
+  });
+  if (!production) await ensureUserEmailIndex();
   console.log(`✅ MongoDB Connected: ${conn.connection.host}`);
 };
