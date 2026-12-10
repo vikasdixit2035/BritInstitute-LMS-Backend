@@ -10,7 +10,8 @@ import { registerZoomMeetingStudent, ZoomApiError } from './zoom.service';
 export const getStudentZoomLink = async (
   cls: ILiveClass, student: { _id: unknown; email?: string; name: string }
 ): Promise<string> => {
-  if (!cls.zoomRegistrationEnabled || !cls.zoomMeetingId) return cls.meetingLink;
+  if (!cls.zoomRegistrationEnabled) return cls.meetingLink;
+  if (!cls.zoomMeetingId) throw new ZoomApiError('Zoom student registration is unavailable for this class', 409);
   const key = { liveClass: cls._id, student: String(student._id), zoomMeetingId: cls.zoomMeetingId };
   const existing = await ZoomRegistration.findOne(key).select('+joinUrl');
   if (existing?.joinUrl) return existing.joinUrl;

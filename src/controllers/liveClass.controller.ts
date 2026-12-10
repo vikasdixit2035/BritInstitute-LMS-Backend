@@ -128,7 +128,7 @@ export const getStudentLiveClasses = async (
       scope.currentIds.has(String(row.cls.batch)));
     const liveClasses = visible.map(row => {
       const { zoomStartUrl, ...cls } = row.cls.toObject();
-      const canJoin = scope.currentIds.has(String(row.cls.batch)) && !row.cancelled &&
+      const canJoin = scope.currentIds.has(String(row.cls.batch)) && !cls.archivedAt && !row.cancelled &&
         (cls.status === 'live' || (cls.status === 'scheduled' && !isExpiredScheduledClass(row.cls)));
       return {
         ...cls,

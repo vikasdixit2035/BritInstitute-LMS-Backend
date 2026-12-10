@@ -1,4 +1,5 @@
 import { Attendance } from '../models/Attendance.model';
+import { config } from '../config/env';
 import { Batch } from '../models/Batch.model';
 import { LectureProgress } from '../models/LectureProgress.model';
 import { LiveClass } from '../models/LiveClass.model';
@@ -30,5 +31,6 @@ export const getAttendanceRevision = async (student: string) => {
     LectureProgress.findOne({ student, attendanceRevisionAt: { $exists: true } })
       .sort({ attendanceRevisionAt: -1 }).select('attendanceRevisionAt').lean(),
   ]);
-  return [global, stamp(attendance, attendance?.updatedAt), stamp(recording, recording?.attendanceRevisionAt)].join('|');
+  return [config.attendanceHistoryCutoff ?? 'no-cutoff', global,
+    stamp(attendance, attendance?.updatedAt), stamp(recording, recording?.attendanceRevisionAt)].join('|');
 };

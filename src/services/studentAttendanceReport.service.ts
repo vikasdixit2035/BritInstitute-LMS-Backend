@@ -80,7 +80,9 @@ export const buildStudentAttendanceReport = async (studentId: string, batchId?: 
     };
   });
   return {
-    studentId, attendanceRevision, batches, scope: batchId ? 'batch' : 'current-and-historical-batches',
+    studentId, attendanceRevision, batches,
+    currentBatches: batches.filter(batch => data.currentIds.has(String(batch._id))),
+    scope: batchId ? 'batch' : 'current-and-historical-batches',
     summary: {
       ...summary,
       totalConductedClasses: summary.finishedClasses,

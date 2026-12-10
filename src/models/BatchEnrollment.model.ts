@@ -13,6 +13,9 @@ export interface IBatchEnrollment extends Document {
 
   addedBy?: mongoose.Types.ObjectId;
   removedBy?: mongoose.Types.ObjectId;
+  transferFrom?: mongoose.Types.ObjectId;
+  transferFromName?: string;
+  transferToName?: string;
 
   createdAt: Date;
   updatedAt: Date;
@@ -61,6 +64,9 @@ const batchEnrollmentSchema =
         type: Schema.Types.ObjectId,
         ref: 'User',
       },
+      transferFrom: { type: Schema.Types.ObjectId, ref: 'Batch' },
+      transferFromName: String,
+      transferToName: String,
     },
     {
       timestamps: true,

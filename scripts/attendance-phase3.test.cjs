@@ -59,7 +59,9 @@ test('live, recorded, and combined percentages use distinct documented denominat
   const { rows: results, summary } = calculation.calculateAttendance(classes, rows, earned, new Set(), now);
   assert.equal(summary.liveAttendancePercentage, 40);
   assert.equal(summary.recordedAttendancePercentage, 29);
-  assert.equal(summary.overallCoveragePercentage, 60);
+  assert.equal(summary.overallCoveragePercentage, 43);
+  assert.equal(summary.certificateAttendancePercentage, 60);
+  assert.equal(summary.pendingVerificationClasses, 2);
   assert.equal(summary.pendingClasses, 1);
   assert.equal(summary.unresolvedClasses, 1);
   assert.equal(summary.recordedOnlyClasses, 1);
@@ -119,7 +121,8 @@ test('unknown presence stays unresolved and only a dated verified absence or man
   assert.equal(data.summary.verifiedLiveClasses, 1);
   assert.equal(data.summary.recordedAttendancePercentage, 0);
   assert.equal(data.summary.eligibleOverallClasses, 2);
-  assert.equal(data.summary.overallCoveragePercentage, 50);
+  assert.equal(data.summary.overallCoveragePercentage, 20);
+  assert.equal(data.summary.certificateAttendancePercentage, 50);
   assert.equal(data.summary.unverifiedUncoveredClasses, 3);
 });
 
@@ -133,6 +136,31 @@ test('certificate uses combined attendance and blocks only unresolved classes wi
   const unresolved = calculation.calculateAttendance(classes, records, new Set(['second']), new Set(), now);
   assert.equal(unresolved.summary.unverifiedUncoveredClasses, 1);
   assert.equal(calculation.attendanceMeetsCertificateRequirement(unresolved.summary, 60), false);
+});
+
+test('historical cutoff excludes only pre-cutoff unverified coverage and preserves certificate rules', () => {
+  const cutoff = +past + 500;
+  const classes = [
+    ...['legacy', 'recorded', 'live', 'manual', 'unknown'].map(id => makeClass(id)),
+    makeClass('boundary', { startedAt: new Date(cutoff) }),
+  ];
+  const stored = [
+    record('legacy', 'present', 'legacy'),
+    record('live', 'present', 'live'),
+    record('manual', 'absent', 'manual'),
+  ];
+  const { rows, summary } = calculation.calculateAttendance(classes, stored, new Set(['recorded']), new Set(), now, cutoff);
+  assert.equal(summary.finishedClasses, 6);
+  assert.equal(summary.overallCoverageClasses, 5);
+  assert.equal(summary.overallCoveragePercentage, 60);
+  assert.equal(summary.historicalUnverifiedClasses, 1);
+  assert.equal(summary.pendingVerificationClasses, 1);
+  assert.equal(summary.unverifiedUncoveredClasses, 2);
+  assert.equal(summary.certificateAttendancePercentage, 75);
+  assert.equal(calculation.attendanceMeetsCertificateRequirement(summary), false);
+  assert.deepEqual(rows.map(row => row.creditSource), ['legacy', 'recorded', 'live', null, null, null]);
+  assert.deepEqual(rows.filter(row => row.historicalUnverified).map(row => row.classId), ['unknown']);
+  assert.deepEqual(calculation.summarizeAttendance(rows), summary);
 });
 
 test('scope retains multiple prior batches and excludes an earlier class outside the enrollment interval', async t => {
@@ -166,7 +194,52 @@ test('scope retains multiple prior batches and excludes an earlier class outside
   const scope = await calculation.loadStudentAttendance(studentId);
   assert.deepEqual(scope.rows.map(row => row.classId), ['prior', 'prior-recorded', 'current']);
   assert.equal(scope.summary.coveredClasses, 2);
-  assert.equal(scope.summary.overallCoveragePercentage, 100);
+  assert.equal(scope.summary.overallCoveragePercentage, 67);
+});
+
+test('student schedule includes running classes across current batches and preserves transfer history', async t => {
+  const model = name => require(`../dist/models/${name}.model`)[name];
+  const secondBatch = '000000000000000000000014';
+  const current = [{ _id: batchId }, { _id: secondBatch }];
+  const joinedAfterStart = new Date(+past + 1000);
+  const meeting = { status: 'live', startedAt: past, zoomRegistrationEnabled: true, meetingLink: 'https://example.zoom.us/j/123' };
+  t.mock.method(model('Batch'), 'find', filter => {
+    if (filter.students) {
+      assert.deepEqual(filter, { students: studentId, isActive: true });
+      return query(current);
+    }
+    return query(filter.archivedAt ? [] : [...current, { _id: oldBatch }]);
+  });
+  t.mock.method(model('BatchEnrollment'), 'find', () => query([
+    { batch: batchId, joinedAt: joinedAfterStart, isActive: true },
+    { batch: secondBatch, joinedAt: joinedAfterStart, isActive: true },
+    { batch: oldBatch, joinedAt: new Date(+past - 1000), leftAt: joinedAfterStart },
+  ]));
+  t.mock.method(model('Attendance'), 'find', () => query([record('archived-live', 'present', 'live', { batch: batchId })]));
+  for (const name of ['LectureProgress', 'RecordedLecture']) {
+    t.mock.method(model(name), 'find', () => query([]));
+  }
+  t.mock.method(model('LiveClass'), 'find', () => query([
+    makeClass('live-first', meeting),
+    makeClass('live-second', { ...meeting, batch: secondBatch }),
+    makeClass('upcoming', { batch: secondBatch, status: 'scheduled', scheduledAt: future }),
+    makeClass('previous-live', { ...meeting, batch: oldBatch }),
+    makeClass('archived-live', { ...meeting, archivedAt: joinedAfterStart }),
+    makeClass('before-joining'),
+    makeClass('previous-history', { batch: oldBatch }),
+  ]));
+
+  const response = res();
+  await getStudentLiveClasses({ user: { id: studentId } }, response);
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.body.liveClasses.map(cls => [cls._id, cls.status, cls.canJoin]), [
+    ['live-first', 'live', true],
+    ['live-second', 'live', true],
+    ['upcoming', 'scheduled', true],
+    ['archived-live', 'live', false],
+    ['previous-history', 'ended', false],
+  ]);
+  assert.equal(response.body.summary.finishedClasses, 1);
 });
 
 test('student summary, schedule, administrator, super administrator and batch share one snapshot contract', async t => {
@@ -222,11 +295,12 @@ test('student summary, schedule, administrator, super administrator and batch sh
   assert.equal(batchReport.statusCode, 200);
   const summary = studentSummary.body.summary;
   for (const report of [schedule.body, ...staffReports, batchReport.body.report]) {
-    for (const key of ['liveAttendancePercentage', 'recordedAttendancePercentage', 'overallCoveragePercentage', 'finishedClasses', 'pendingClasses']) {
+    for (const key of ['liveAttendancePercentage', 'recordedAttendancePercentage', 'overallCoveragePercentage', 'finishedClasses', 'pendingVerificationClasses', 'historicalUnverifiedClasses']) {
       assert.equal(report.summary[key], summary.metrics[key]);
     }
   }
-  assert.equal(summary.metrics.overallCoveragePercentage, 100);
+  assert.equal(summary.metrics.overallCoveragePercentage, 67);
+  assert.equal(summary.metrics.certificateAttendancePercentage, 100);
   assert.equal(summary.attendanceRevision, 'fixture-revision');
   assert.equal(batchReport.body.report.attendanceRevision, summary.attendanceRevision);
   assert.deepEqual(staffReports[0].classes, staffReports[1].classes);
@@ -267,5 +341,11 @@ test('the lightweight revision changes for Zoom, a manual correction, and a reco
   assert.notEqual(completed, corrected);
   clock += 6000;
   zoomAt = new Date(clock);
-  assert.notEqual(await revisionService.getAttendanceRevision(studentId), completed);
+  const synced = await revisionService.getAttendanceRevision(studentId);
+  assert.notEqual(synced, completed);
+  const { config } = require('../dist/config/env');
+  const previousCutoff = config.attendanceHistoryCutoff;
+  t.after(() => { config.attendanceHistoryCutoff = previousCutoff; });
+  config.attendanceHistoryCutoff = +past;
+  assert.notEqual(await revisionService.getAttendanceRevision(studentId), synced);
 });

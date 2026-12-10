@@ -25,10 +25,9 @@ export const matchZoomParticipants = (
   identities: VerifiedIdentity[],
   uniqueEmails: Set<string>
 ) => {
-  const registrationsById = new Map(registrations.map(row => [row.zoomRegistrantId, String(row.student)]));
+  const registrationsById = new Map<string, Set<string>>();
   const names = new Map<string, Set<string>>();
   const emails = new Map<string, Set<string>>();
-  const verifiedEmailsByStudent = new Map<string, Set<string>>();
   const add = (index: Map<string, Set<string>>, key: string, id: string) => {
     if (!key) return;
     const ids = index.get(key) ?? new Set<string>();
@@ -36,12 +35,17 @@ export const matchZoomParticipants = (
     index.set(key, ids);
   };
 
+  for (const row of registrations) {
+    if (!row.zoomRegistrantId.startsWith('pending:')) {
+      add(registrationsById, row.zoomRegistrantId, String(row.student));
+    }
+  }
+
   for (const identity of identities) {
     add(names, normalizeZoomName(identity.zoomName), String(identity.student));
     const email = normalizeZoomEmail(identity.normalizedEmail);
     if (uniqueEmails.has(email)) {
       add(emails, email, String(identity.student));
-      add(verifiedEmailsByStudent, String(identity.student), email);
     }
   }
 
@@ -56,25 +60,22 @@ export const matchZoomParticipants = (
   const present = new Set<string>();
   const review = new Map<string, { name: string; reason: string }>();
   for (const row of participants) {
-    if (!row || !Number.isFinite(Number(row.duration)) || Number(row.duration) <= 0) continue;
+    if (!row || row.status === 'in_waiting_room' || !Number.isFinite(Number(row.duration)) || Number(row.duration) <= 0) continue;
     const name = normalizeZoomName(row.name);
     const email = normalizeZoomEmail(row.user_email);
-    const registrant = row.registrant_id && registrationsById.get(row.registrant_id);
+    const registrantIds = registrationsById.get(row.registrant_id ?? '') ?? [];
     const emailIds = emails.get(email) ?? new Set<string>();
     const nameIds = names.get(name) ?? new Set<string>();
-    const trusted = new Set([...emailIds, ...(registrant ? [registrant] : [])]);
-    const candidates = trusted.size ? trusted : nameIds;
-    const student = candidates.size === 1 ? candidates.values().next().value : undefined;
-    const conflicts = trusted.size > 1 || (student && nameIds.size === 1 && !nameIds.has(student));
-    const verifiedEmails = student ? verifiedEmailsByStudent.get(student) : undefined;
-    const ambiguousName = !trusted.size && (nameIds.size > 1 || (participantsByName.get(name)?.size ?? 0) > 1 ||
-      (email && verifiedEmails && !verifiedEmails.has(email)));
-    if (!conflicts && !ambiguousName && student && roster.has(student)) {
+    const trusted = new Set([...emailIds, ...registrantIds]);
+    const student = trusted.size === 1 ? trusted.values().next().value : undefined;
+    if (student && roster.has(student)) {
       present.add(student);
       continue;
     }
 
-    const reason = conflicts || ambiguousName ? 'ambiguous_identity' : 'unmatched_identity';
+    const ambiguous = trusted.size > 1 ||
+      (!trusted.size && (nameIds.size > 1 || (participantsByName.get(name)?.size ?? 0) > 1));
+    const reason = ambiguous ? 'ambiguous_identity' : 'unmatched_identity';
     const label = String(row.name || 'Unknown participant').slice(0, 120);
     if (review.size < 100) review.set(JSON.stringify([label, reason]), { name: label, reason });
   }
