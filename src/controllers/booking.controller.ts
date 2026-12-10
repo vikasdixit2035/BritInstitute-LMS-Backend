@@ -30,10 +30,18 @@ const DEFAULT_SLOT_MINUTES = 30;
 const MAX_DAILY_BOOKINGS = 2;
 
 const AVAILABLE_SLOT_TIMES = [
-  '10:00',
-  '12:00',
-  '14:00',
-  '16:00',
+  "15:00",
+  "15:30",
+  "16:00",
+  "16:30",
+  "17:00",
+  "17:30",
+  "18:00",
+  "18:30",
+  "19:00",
+  "19:30",
+  "20:00",
+  "20:30",
 ];
 
 const ALLOWED_BOOKING_DAYS = [
@@ -121,9 +129,7 @@ const getUkSlotTime = (date: Date): string => {
 };
 
 const isAllowedBookingDay = (date: Date): boolean => {
-  return ALLOWED_BOOKING_DAYS.includes(
-    getUkWeekday(date)
-  );
+  return ALLOWED_BOOKING_DAYS.includes(getUkWeekday(date));
 };
 
 const isAllowedBookingSlot = (date: Date): boolean => {
