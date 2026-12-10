@@ -322,7 +322,7 @@ const getStudentPortalSnapshot = async (
 
       // Existing frontend metrics
       learningProgress,
-      attendanceRate: attendance.liveAttendancePercentage,
+      attendanceRate: attendance.overallCoveragePercentage,
       recordingCompletion,
       assignmentCompletion,
 

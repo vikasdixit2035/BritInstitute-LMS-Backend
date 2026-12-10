@@ -59,7 +59,7 @@ test('live, recorded, and combined percentages use distinct documented denominat
   const { rows: results, summary } = calculation.calculateAttendance(classes, rows, earned, new Set(), now);
   assert.equal(summary.liveAttendancePercentage, 40);
   assert.equal(summary.recordedAttendancePercentage, 29);
-  assert.equal(summary.overallCoveragePercentage, 43);
+  assert.equal(summary.overallCoveragePercentage, 60);
   assert.equal(summary.pendingClasses, 1);
   assert.equal(summary.unresolvedClasses, 1);
   assert.equal(summary.recordedOnlyClasses, 1);
@@ -112,9 +112,15 @@ test('unknown presence stays unresolved and only a dated verified absence or man
     new Set(), new Set(['dated', 'recorded-legacy']), now
   );
   assert.deepEqual(data.rows.map(row => row.liveStatus), ['unresolved', 'absent', 'unresolved', 'pending', 'unresolved']);
-  assert.equal(data.summary.coveredClasses, 0);
+  assert.equal(data.summary.coveredClasses, 1);
+  assert.equal(data.summary.legacyAttended, 1);
+  assert.equal(data.rows.find(row => row.classId === 'legacy-present').creditSource, 'legacy');
+  assert.equal(data.summary.liveAttended, 0);
   assert.equal(data.summary.verifiedLiveClasses, 1);
   assert.equal(data.summary.recordedAttendancePercentage, 0);
+  assert.equal(data.summary.eligibleOverallClasses, 2);
+  assert.equal(data.summary.overallCoveragePercentage, 50);
+  assert.equal(data.summary.unverifiedUncoveredClasses, 3);
 });
 
 test('certificate uses combined attendance and blocks only unresolved classes without a credit', () => {
@@ -160,7 +166,7 @@ test('scope retains multiple prior batches and excludes an earlier class outside
   const scope = await calculation.loadStudentAttendance(studentId);
   assert.deepEqual(scope.rows.map(row => row.classId), ['prior', 'prior-recorded', 'current']);
   assert.equal(scope.summary.coveredClasses, 2);
-  assert.equal(scope.summary.overallCoveragePercentage, 67);
+  assert.equal(scope.summary.overallCoveragePercentage, 100);
 });
 
 test('student summary, schedule, administrator, super administrator and batch share one snapshot contract', async t => {
@@ -220,7 +226,7 @@ test('student summary, schedule, administrator, super administrator and batch sh
       assert.equal(report.summary[key], summary.metrics[key]);
     }
   }
-  assert.equal(summary.metrics.overallCoveragePercentage, 67);
+  assert.equal(summary.metrics.overallCoveragePercentage, 100);
   assert.equal(summary.attendanceRevision, 'fixture-revision');
   assert.equal(batchReport.body.report.attendanceRevision, summary.attendanceRevision);
   assert.deepEqual(staffReports[0].classes, staffReports[1].classes);

@@ -94,8 +94,7 @@ export const buildStudentAttendanceReport = async (studentId: string, batchId?: 
       creditedClasses: summary.coveredClasses,
       liveCredits: summary.liveAttended,
       recordedCredits: summary.recordedOnlyClasses,
-      legacyCredits: classes.filter(row => row.attendance.storedStatus === 'present' &&
-        (row.attendance.source === 'legacy' || row.attendance.source === null)).length,
+      legacyCredits: summary.legacyAttended,
       absentClasses: summary.liveAbsent,
     },
     classes, recordings: recordingDetails,

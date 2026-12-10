@@ -22,7 +22,7 @@ interface AttendanceRow<C extends ClassForAttendance = ClassForAttendance, A ext
   record?: A;
   liveStatus: LiveAttendanceStatus;
   recorded: boolean;
-  creditSource: 'live' | 'recorded' | null;
+  creditSource: 'live' | 'recorded' | 'legacy' | null;
   completed: boolean;
   upcoming: boolean;
   cancelled: boolean;
@@ -61,7 +61,7 @@ export const calculateAttendance = <C extends ClassForAttendance, A extends Stor
     const record = byClass.get(classId);
     const manual = isManual(record);
     const cancelled = isCancelledClass(cls);
-    const completed = finishedForAttendance(cls, now);
+    const completed = !cancelled && finishedForAttendance(cls, now);
     const upcoming = !cancelled && +cls.scheduledAt > now;
     let liveStatus: LiveAttendanceStatus = cancelled ? 'cancelled' : 'pending';
     if (completed) {
@@ -72,7 +72,19 @@ export const calculateAttendance = <C extends ClassForAttendance, A extends Stor
       else if (!['pending', 'syncing', 'failed'].includes(cls.zoomAttendanceSyncStatus ?? '')) liveStatus = 'unresolved';
     }
     const recorded = completed && earnedRecordingIds.has(classId);
-    const creditSource = attendanceCreditSource(liveStatus === 'present', recorded);
+    const historicalCredit = completed &&
+      !manual &&
+      record != null &&
+      String(record.status).trim() === 'present' &&
+      (record.attendanceSource == null ||
+       record.attendanceSource === 'legacy');
+
+    const verifiedCredit = attendanceCreditSource(
+      liveStatus === 'present', recorded
+    );
+
+    const creditSource = verifiedCredit ??
+      (historicalCredit ? 'legacy' : null);
     return { classId, cls, record, liveStatus, recorded, creditSource, completed, upcoming, cancelled, manual };
   });
 
@@ -80,12 +92,21 @@ export const calculateAttendance = <C extends ClassForAttendance, A extends Stor
 };
 
 export const summarizeAttendance = (rows: AttendanceRow[]) => {
-  const completed = rows.filter(row => row.completed);
+  const completed = rows.filter(row => row.completed && !row.cancelled);
   const liveAttended = completed.filter(row => row.liveStatus === 'present').length;
   const liveAbsent = completed.filter(row => row.liveStatus === 'absent').length;
   const recordedAttended = completed.filter(row => row.recorded).length;
   const recordedOnlyClasses = completed.filter(row => row.creditSource === 'recorded').length;
-  const coveredClasses = liveAttended + recordedOnlyClasses;
+  const legacyAttended = completed.filter(
+    row => row.creditSource === 'legacy'
+  ).length;
+
+  const coveredClasses =
+    liveAttended + recordedOnlyClasses + legacyAttended;
+  const confirmedUncoveredClasses = completed.filter(
+    row => !row.creditSource && row.liveStatus === 'absent'
+  ).length;
+  const eligibleOverallClasses = coveredClasses + confirmedUncoveredClasses;
   const verifiedLiveClasses = liveAttended + liveAbsent;
   const percent = (numerator: number, denominator: number) =>
     denominator ? Math.round(numerator / denominator * 100) : 0;
@@ -95,11 +116,12 @@ export const summarizeAttendance = (rows: AttendanceRow[]) => {
     upcomingClasses: rows.filter(row => row.upcoming).length,
     cancelledClasses: rows.filter(row => row.cancelled).length,
     verifiedLiveClasses,
-    eligibleOverallClasses: completed.length,
+    eligibleOverallClasses,
     liveAttended,
     liveAbsent,
     recordedAttended,
     recordedOnlyClasses,
+    legacyAttended,
     coveredClasses,
     pendingClasses: completed.filter(row => row.liveStatus === 'pending').length,
     unresolvedClasses: completed.filter(row => row.liveStatus === 'unresolved').length,
@@ -108,7 +130,7 @@ export const summarizeAttendance = (rows: AttendanceRow[]) => {
     manualAttendanceCount: completed.filter(row => row.manual).length,
     liveAttendancePercentage: percent(liveAttended, verifiedLiveClasses),
     recordedAttendancePercentage: percent(recordedAttended, completed.length),
-    overallCoveragePercentage: percent(coveredClasses, completed.length),
+    overallCoveragePercentage: percent(coveredClasses, eligibleOverallClasses),
   };
 };
 

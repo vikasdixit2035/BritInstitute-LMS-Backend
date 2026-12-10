@@ -99,15 +99,34 @@ const creditPresence = async (cls: ILiveClass, student: string): Promise<void> =
   }, { $set: { status: 'present', attendanceSource: 'live', markedAt: new Date() } });
 };
 
-const getVerifiedEmailSet = async (identities: VerifiedIdentity[]) => {
-  const emails = [...new Set(identities.map(row => normalizeZoomEmail(row.normalizedEmail)).filter(Boolean))];
-  const users = await User.find({ role: 'student', email: { $in: emails } }).select('_id email').lean();
-  return new Set(emails.filter(email => {
-    const owners = users.filter(user => normalizeZoomEmail(user.email) === email);
-    return owners.length === 0 || (owners.length === 1 && identities
-      .filter(row => normalizeZoomEmail(row.normalizedEmail) === email)
-      .every(row => String(row.student) === String(owners[0]._id)));
-  }));
+// Match only globally unique account emails; never guess from display names.
+const getEmailEvidence = async (identities: VerifiedIdentity[]) => {
+  const users = await User.find({ email: { $exists: true } }).select('_id email').lean();
+  const owners = new Map<string, Set<string>>();
+  for (const user of users) {
+    const email = normalizeZoomEmail(user.email);
+    if (!email) continue;
+    const ids = owners.get(email) ?? new Set<string>();
+    ids.add(String(user._id));
+    owners.set(email, ids);
+  }
+  const evidence = [...identities];
+  const claims = new Map<string, Set<string>>();
+  for (const row of evidence) {
+    const email = normalizeZoomEmail(row.normalizedEmail);
+    if (!email) continue;
+    const ids = claims.get(email) ?? new Set<string>();
+    ids.add(String(row.student));
+    claims.set(email, ids);
+  }
+  const uniqueEmails = new Set<string>();
+  for (const [email, ids] of claims) {
+    const accountOwners = owners.get(email);
+    if (ids.size === 1 && (!accountOwners || (accountOwners.size === 1 && accountOwners.has([...ids][0])))) {
+      uniqueEmails.add(email);
+    }
+  }
+  return { evidence, uniqueEmails };
 };
 
 export const syncZoomAttendanceForLiveClass = async (id: string): Promise<boolean> => {
@@ -180,7 +199,8 @@ export const syncZoomAttendanceForLiveClass = async (id: string): Promise<boolea
     ]);
     const students = await User.find({ _id: { $in: [...roster] }, role: 'student' }).select('_id').lean();
     const eligible = new Set(students.map(row => String(row._id)));
-    const matched = matchZoomParticipants(participants, eligible, registrations, identities, await getVerifiedEmailSet(identities));
+    const { evidence, uniqueEmails } = await getEmailEvidence(identities);
+    const matched = matchZoomParticipants(participants, eligible, registrations, evidence, uniqueEmails);
 
     for (const student of matched.present) {
       ownsLease.zoomAttendanceLeaseUntil.$gt = new Date();
@@ -195,8 +215,8 @@ export const syncZoomAttendanceForLiveClass = async (id: string): Promise<boolea
     const resolved = new Set(confirmed.map(row => String(row.student)));
     const unresolved = [...eligible].filter(student => !resolved.has(student)).length;
     const completed = unresolved === 0 && eligible.size > 0;
-    const retryAt = !completed && cls.endedAt && Date.now() - +cls.endedAt < 60 * 60_000
-      ? new Date(Date.now() + 15 * 60_000) : undefined;
+    const retryAt = !completed ? new Date(Date.now() +
+      (cls.endedAt && Date.now() - +cls.endedAt < 60 * 60_000 ? 15 : 360) * 60_000) : undefined;
     const result = await finish(completed ? 'completed' : 'review',
       completed ? undefined : 'student_attendance_requires_review', matched.review, unresolved, retryAt);
     return completed && result.modifiedCount === 1;
