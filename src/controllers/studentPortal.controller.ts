@@ -37,7 +37,7 @@ const getStudentPortalSnapshot = async (
     isActive: true,
   })
     .populate('course', 'title description')
-    .sort({ startDate: -1 });
+    .sort({ startDate: -1, _id: 1 });
 
   const batchIds = batches.map(batch => batch._id);
   const scope = await loadStudentAttendance(studentId);
@@ -291,6 +291,7 @@ const getStudentPortalSnapshot = async (
 
   return {
 
+    currentBatches: batches.map(batch => ({ id: String(batch._id), name: batch.name })),
     activeBatch: activeBatch
       ? {
           id: String(activeBatch._id),
@@ -490,7 +491,7 @@ const buildCertificate = (
     },
     {
       label: 'Overall attendance at least 70%',
-      value: snapshot.metrics.overallCoveragePercentage,
+      value: snapshot.metrics.certificateAttendancePercentage,
       target: 70,
       passed: attendanceMeetsCertificateRequirement(snapshot.metrics),
     },

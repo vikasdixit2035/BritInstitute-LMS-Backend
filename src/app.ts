@@ -21,6 +21,7 @@ import projectRoutes from './routes/project.routes';
 import placementDriveRoutes from './routes/placementDriveRoutes';
 import chatbotRoutes from './routes/chatbot.routes';
 import { startAttendanceJob } from './jobs/attendance.job';
+import { startLearnerEngagementJob } from './jobs/learnerEngagement.job';
 import { startBookingEmailJob } from './jobs/bookingEmail.job';
 import { startClassFeedbackJob } from './jobs/classFeedback.job';
 import classFeedbackRoutes from './routes/classFeedback.routes';
@@ -83,6 +84,7 @@ const start = async (): Promise<void> => {
   validateRuntimeConfig();
   await connectDB();
   startAttendanceJob();
+  startLearnerEngagementJob();
   startBookingEmailJob();
   startClassFeedbackJob();
   app.listen(config.port, () => {

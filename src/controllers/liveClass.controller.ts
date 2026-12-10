@@ -1,4 +1,5 @@
 import { isCancelledClass } from '../services/attendanceScope.service';
+import { NEW_ATTENDANCE_PERCENT } from '../services/attendancePolicy';
 import { loadStudentAttendance, publicAttendanceRow } from '../services/attendanceCalculation.service';
 import mongoose from 'mongoose';
 import { Response } from 'express';
@@ -67,6 +68,7 @@ export const createLiveClass = async (req: AuthRequest, res: Response): Promise<
     });
 
     const liveClass = await LiveClass.create({
+      attendanceThresholdPercent: NEW_ATTENDANCE_PERCENT,
       batch,
       classNumber,
       topic,
@@ -128,7 +130,7 @@ export const getStudentLiveClasses = async (
       scope.currentIds.has(String(row.cls.batch)));
     const liveClasses = visible.map(row => {
       const { zoomStartUrl, ...cls } = row.cls.toObject();
-      const canJoin = scope.currentIds.has(String(row.cls.batch)) && !row.cancelled &&
+      const canJoin = scope.currentIds.has(String(row.cls.batch)) && !cls.archivedAt && !row.cancelled &&
         (cls.status === 'live' || (cls.status === 'scheduled' && !isExpiredScheduledClass(row.cls)));
       return {
         ...cls,

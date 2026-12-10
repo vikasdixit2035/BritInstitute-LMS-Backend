@@ -1,5 +1,6 @@
 
 import cron from 'node-cron';
+import { refreshLearnersEngagement } from '../services/learnerEngagement.service';
 
 import { hasZoomApiCredentials } from '../config/env';
 import { LiveClass } from '../models/LiveClass.model';
@@ -64,6 +65,8 @@ export const startAttendanceJob = (): void => {
 
         const result =
           await syncPendingZoomAttendance();
+
+        if (result.verifiedStudents?.length) await refreshLearnersEngagement(result.verifiedStudents);
 
         if (result.checked > 0) {
 

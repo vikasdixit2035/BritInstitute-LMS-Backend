@@ -30,5 +30,6 @@ const batchSchema = new Schema<IBatch>(
 );
 
 batchSchema.index({ updatedAt: -1 });
+batchSchema.index({ students: 1, isActive: 1 });
 
 export const Batch = mongoose.model<IBatch>('Batch', batchSchema);

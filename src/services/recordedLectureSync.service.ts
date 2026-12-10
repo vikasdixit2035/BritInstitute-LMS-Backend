@@ -1,3 +1,4 @@
+import { NEW_ATTENDANCE_PERCENT } from './attendancePolicy';
 import { matchZoomOccurrence, occurrenceMatchesClass } from './zoomOccurrence.service';
 import { ILiveClass } from '../models/LiveClass.model';
 import { RecordedLecture } from '../models/RecordedLecture.model';
@@ -60,6 +61,7 @@ export const syncRecordedLectureForLiveClass = async (liveClass: ILiveClass): Pr
     existing ? { _id: existing._id, updatedAt: existing.updatedAt, archivedAt: { $exists: false } }
       : { liveClass: liveClass._id, archivedAt: { $exists: false }, recordingSource: { $ne: 'manual' } },
     {
+      ...(!existing ? { $setOnInsert: { attendanceThresholdPercent: NEW_ATTENDANCE_PERCENT } } : {}),
       batch: liveClass.batch,
       liveClass: liveClass._id,
       title,
@@ -121,6 +123,7 @@ export const syncZoomRecordingForLiveClass = async (
     await RecordedLecture.findOneAndUpdate(
       writable,
       {
+        ...(!existing ? { $setOnInsert: { attendanceThresholdPercent: NEW_ATTENDANCE_PERCENT } } : {}),
         batch: liveClass.batch,
         liveClass: liveClass._id,
         title: `${liveClass.classNumber} - ${liveClass.topic}`,
@@ -145,6 +148,7 @@ export const syncZoomRecordingForLiveClass = async (
   const saved = await RecordedLecture.findOneAndUpdate(
     writable,
     {
+      ...(!existing ? { $setOnInsert: { attendanceThresholdPercent: NEW_ATTENDANCE_PERCENT } } : {}),
       batch: liveClass.batch,
       liveClass: liveClass._id,
       title,

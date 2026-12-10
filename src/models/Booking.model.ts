@@ -218,7 +218,7 @@ const bookingSchema = new Schema<IBooking>(
       select: false,
     },
   },
-  { timestamps: true }
+  { timestamps: true, optimisticConcurrency: true }
 );
 
 // Existing indexes

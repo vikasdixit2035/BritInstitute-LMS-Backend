@@ -5,6 +5,7 @@ import { IRecordedLecture, RecordedLecture } from '../models/RecordedLecture.mod
 import { IRecordingPlaybackSession, RecordingPlaybackSession } from '../models/RecordingPlaybackSession.model';
 
 import { getTrustedRecordingDurationUs } from './recordingDuration.service';
+import { meetsAttendanceThreshold } from './attendancePolicy';
 import { CONTENT_UNITS_PER_SECOND, mergeWatchedRanges, recordingCoverage, WatchedRange } from './recordingCoverage.service';
 
 const maxWatchedRanges = 2048;
@@ -163,7 +164,7 @@ export const startRecordingPlayback = async (
     throw conflict('SESSION_ACTIVE', 'Playback is being tracked in another player. Pause it or switch tracking to this player.');
   }
 
-  return { playbackToken: token, progress, coverage: recordingCoverage(progress, mediaVersion, durationUs) };
+  return { playbackToken: token, progress, coverage: recordingCoverage(progress, mediaVersion, durationUs, lecture.attendanceThresholdPercent) };
 };
 
 export const saveRecordingPlayback = async (
@@ -191,7 +192,8 @@ export const saveRecordingPlayback = async (
       const previous = await LectureProgress.findOne(key).session(txn).lean();
       const { cursor, ranges } = applyPlaybackEvents(lease, events, +now - +lease.issuedAt);
       if (cursor.sequence === lease.sequence) {
-        return { progress: previous, coverage: recordingCoverage(previous, lease.mediaVersion, lease.durationUs ?? null), acknowledgedSequence: lease.sequence };
+        return { progress: previous, coverage: recordingCoverage(previous, lease.mediaVersion, lease.durationUs ?? null, lecture.attendanceThresholdPercent),
+          acknowledgedSequence: lease.sequence };
       }
 
       // Updating the same lease document serializes other tabs, retries, and explicit handoffs.
@@ -202,21 +204,28 @@ export const saveRecordingPlayback = async (
       if (updated.matchedCount !== 1) throw conflict('SESSION_EXPIRED', 'Playback tracking moved to another player.');
 
       const { fullVideoCompleted, ...totals } = recordingTotals(previous, ranges, lease.mediaVersion, lease.durationUs);
+      const qualifies = lecture.attendanceThresholdPercent
+        ? meetsAttendanceThreshold(totals.coveredContentUs ?? 0, lease.durationUs ?? 0, lecture.attendanceThresholdPercent)
+        : fullVideoCompleted;
       const legacyClass = previous?.isCompleted && !previous.verifiedPlaybackProtocol && !lecture.fullVideoCreditRequired
         ? lecture.liveClass : undefined;
-      const attendanceClass = totals.isCompleted ? previous?.attendanceClass ?? legacyClass ??
-        (fullVideoCompleted ? lease.attendanceClass : undefined) : undefined;
+      const attendanceClass = previous?.attendanceClass ?? legacyClass ?? (qualifies ? lease.attendanceClass : undefined);
+      const earnedAt = previous?.recordingAttendanceEarnedAt ?? (attendanceClass ||
+        (qualifies && lecture.attendanceThresholdPercent) ? now : undefined);
       const progress = await LectureProgress.findOneAndUpdate(key, { $set: {
         ...totals,
         batch: lecture.batch,
         lastPosition: cursor.position,
         verifiedPlaybackProtocol: true,
-        ...(totals.isCompleted && (!previous?.isCompleted ||
-          (attendanceClass && !previous?.recordingAttendanceEarnedAt)) ? { attendanceRevisionAt: now } : {}),
-        ...(attendanceClass ? { attendanceClass, recordingAttendanceEarnedAt: previous?.recordingAttendanceEarnedAt ?? now } : {}),
+        ...((totals.isCompleted && !previous?.isCompleted) ||
+          (earnedAt && !previous?.recordingAttendanceEarnedAt) ||
+          (attendanceClass && !previous?.attendanceClass) ? { attendanceRevisionAt: now } : {}),
+        ...(attendanceClass ? { attendanceClass } : {}),
+        ...(earnedAt ? { recordingAttendanceEarnedAt: earnedAt } : {}),
       } }, { session: txn, upsert: true, new: true, runValidators: true }).lean();
 
-      return { progress, coverage: recordingCoverage(progress, lease.mediaVersion, lease.durationUs ?? null), acknowledgedSequence: cursor.sequence };
+      return { progress, coverage: recordingCoverage(progress, lease.mediaVersion, lease.durationUs ?? null, lecture.attendanceThresholdPercent),
+        acknowledgedSequence: cursor.sequence };
     });
   } finally {
     await txn.endSession();

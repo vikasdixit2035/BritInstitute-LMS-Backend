@@ -15,6 +15,7 @@ export interface IAttendance extends Document {
 
   status: AttendanceStatus;
   attendanceSource?: AttendanceSource;
+  historicalRecordedCredit?: boolean;
 
   isManualOverride: boolean;
   manuallyMarkedBy?: mongoose.Types.ObjectId;
@@ -63,6 +64,7 @@ const attendanceSchema = new Schema<IAttendance>(
       type: String,
       enum: ['live', 'recorded', 'legacy', 'manual'],
     },
+    historicalRecordedCredit: Boolean,
 
     isManualOverride: {
       type: Boolean,

@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, urlencoded } from 'express';
 import { protect, authorize } from '../middleware/auth.middleware';
 
 import {
@@ -10,10 +10,16 @@ import {
   rescheduleBooking,
   adminGetBookings,
   adminUpdateBooking,
+  showBookingEmailApproval,
+  acceptBookingFromEmail,
   submitBookingFeedback,
 } from '../controllers/booking.controller';
 
 const router = Router();
+
+// Only these two endpoints use signed email tokens instead of LMS login.
+router.get('/email-approval', showBookingEmailApproval);
+router.post('/email-approval', urlencoded({ extended: false, limit: '4kb' }), acceptBookingFromEmail);
 
 router.use(protect);
 

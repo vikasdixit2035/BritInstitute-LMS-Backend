@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { buildBookingApprovalUrl } from './bookingApprovalLink';
 import { Types } from 'mongoose';
 import { Booking, BookingEmail, IBooking } from '../models/Booking.model';
 import { User } from '../models/User.model';
@@ -94,6 +95,18 @@ export const resetBookingReminders = (
     booking.emailNotifications.push(reminder);
   }
 };
+// Replace the approval request whenever a booking returns to pending.
+export const refreshBookingApprovalRequest = (booking: IBooking): void => {
+  if (!booking.emailNotifications) booking.emailNotifications = [];
+  booking.emailNotifications.forEach((email, index) => {
+    if (email.kind === 'confirmation' && email.state === 'pending') {
+      booking.set(`emailNotifications.${index}.state`, 'skipped');
+    }
+  });
+  const [confirmation] = createBookingEmails(booking.dateTime);
+  booking.emailNotifications.push(confirmation);
+};
+
 const escapeHtml = (value: string) => value.replace(/[&<>"']/g, character => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[character]!));
@@ -244,6 +257,16 @@ const staffEmails = [
     'Brit Institute',
   ];
 
+  const approvalUrl = email.kind === 'confirmation' && email.audience === 'office'
+    ? buildBookingApprovalUrl(booking, String(email._id))
+    : undefined;
+
+  const emailLines = approvalUrl
+    ? lines.map(line => line === introduction
+      ? 'A student has requested a one-to-one mentoring session. Use the button below to review and accept it.'
+      : line)
+    : lines;
+
   return {
     from: `Brit Institute <${SESSION_EMAIL_ADDRESS}>`,
 
@@ -253,11 +276,13 @@ const staffEmails = [
 
     subject: `Brit Institute | ${subject}`,
 
-    text: lines.join('\n\n'),
+    text: emailLines.join('\n\n') + (approvalUrl ? `\n\nAccept Session: ${approvalUrl}` : ''),
 
-    html: lines
+    html: emailLines
       .map(line => `<p>${escapeHtml(line)}</p>`)
-      .join('\n'),
+      .join('\n') + (approvalUrl
+        ? `<p><a href="${escapeHtml(approvalUrl)}" style="display:inline-block;background:#173b75;color:#ffffff;padding:14px 24px;border-radius:6px;text-decoration:none;font-weight:bold;">Accept Session</a></p><p>This link expires at the scheduled start time. Do not forward it.</p>`
+        : ''),
   };
 };
 

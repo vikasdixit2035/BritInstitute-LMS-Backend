@@ -15,13 +15,16 @@ export const getZoomAttendanceReview = async (req: AuthRequest, res: Response): 
       return;
     }
     const cls = await LiveClass.findById(req.params.id).select(
-      'zoomAttendanceSyncStatus zoomAttendanceFailure zoomAttendanceUnresolvedCount zoomAttendanceLastAttemptAt zoomAttendanceNextAttemptAt +zoomAttendanceReview'
+      'zoomMeetingId zoomAttendanceSyncStatus zoomAttendanceFailure zoomAttendanceUnresolvedCount zoomAttendanceLastAttemptAt zoomAttendanceNextAttemptAt zoomAttendancePolicyAttempts +zoomAttendanceReview +zoomAttendanceLearnerReview'
     ).lean();
     if (!cls) {
       res.status(404).json({ success: false, message: 'Class not found' });
       return;
     }
-    res.set('Cache-Control', 'private, no-store').json({ success: true, review: cls });
+    const { zoomMeetingId, ...review } = cls;
+    res.set('Cache-Control', 'private, no-store').json({ success: true, review: {
+      ...review, zoomAttendanceFailure: review.zoomAttendanceFailure ?? (!zoomMeetingId ? 'missing_meeting_id' : undefined),
+    } });
   } catch {
     res.status(500).json({ success: false, message: 'Unable to load Zoom attendance review' });
   }
@@ -84,7 +87,7 @@ export const retryZoomAttendance = async (req: AuthRequest, res: Response): Prom
       zoomMeetingId: { $type: 'string', $ne: '' },
       $or: [{ zoomAttendanceLeaseUntil: { $exists: false } }, { zoomAttendanceLeaseUntil: { $lte: now } }],
     }, {
-      $set: { zoomAttendanceSyncStatus: 'pending', zoomAttendanceNextAttemptAt: now },
+      $set: { zoomAttendanceSyncStatus: 'pending', zoomAttendanceNextAttemptAt: now, zoomAttendancePolicyAttempts: 0 },
       $unset: { zoomAttendanceFailure: 1 },
     });
     if (!result.matchedCount) {

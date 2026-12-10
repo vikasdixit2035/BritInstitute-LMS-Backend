@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { protect } from '../middleware/auth.middleware';
+import { transferStudent } from '../controllers/batchTransfer.controller';
 import { adminOnly } from '../middleware/admin.middleware';
 import {
   createBatch, getBatches, getBatch,
@@ -21,6 +22,7 @@ router.delete('/:id', deleteBatch);
 
 // Student management within a batch
 router.post('/:id/students', addStudentToBatch);
+router.post('/:id/students/transfer', transferStudent);
 router.delete('/:id/students/:studentId', removeStudentFromBatch);
 router.get('/:id/students/former', getFormerBatchStudents);
 router.get('/:id/students/:studentId/report', getStudentBatchReport);

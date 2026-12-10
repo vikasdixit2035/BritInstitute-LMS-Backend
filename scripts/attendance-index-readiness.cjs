@@ -26,24 +26,33 @@ async function main() {
     const hello = await db.command({ hello: 1 });
     const transactionsSupported = Boolean((hello.setName || hello.msg === 'isdbgrid') && hello.logicalSessionTimeoutMinutes);
     const missing = [];
-    for (const name of modelNames) {
-      const model = require(`../dist/models/${name}.model`)[name];
+    const engagement = require('../dist/models/LearnerEngagement.model');
+    const models = [
+      ...modelNames.map(name => require(`../dist/models/${name}.model`)[name]),
+      engagement.LearnerEngagement, engagement.MentoringAttendanceEvidence, engagement.MentoringAttendanceAttempt,
+    ];
+    const groups = models.map(model => {
       const expected = model.schema.indexes();
+      const name = model.modelName;
       if (name === 'User') expected.push([{ email: 1 }, {
         unique: true, partialFilterExpression: { email: { $type: 'string', $gt: '' } },
       }]);
+      return { collection: model.collection.name, expected };
+    });
+    groups.push({ collection: 'bookings', expected: [[{ status: 1, dateTime: 1, _id: 1 }], [{ zoomMeetingId: 1 }]] });
+    for (const { collection, expected } of groups) {
       let actual = [];
-      try { actual = await db.collection(model.collection.name).indexes(); }
+      try { actual = await db.collection(collection).indexes(); }
       catch (error) { if (error.code !== 26) throw error; }
-      for (const [key, options] of expected) {
+      for (const [key, options = {}] of expected) {
         if (!actual.some(index => matches(index, key, options))) {
-          missing.push({ collection: model.collection.name, key,
+          missing.push({ collection, key,
             unique: !!options.unique, sparse: !!options.sparse,
             expireAfterSeconds: options.expireAfterSeconds, partialFilterExpression: options.partialFilterExpression });
         }
       }
     }
-    console.log(JSON.stringify({ transactionsSupported, missingOrMismatchedIndexes: missing }, null, 2));
+    console.log(JSON.stringify({ database: db.databaseName, transactionsSupported, missingOrMismatchedIndexes: missing }, null, 2));
     if (!transactionsSupported || missing.length) process.exitCode = 1;
   } finally {
     await client.close();

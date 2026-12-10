@@ -3,6 +3,7 @@ import { User } from '../models/User.model';
 import { Course } from '../models/Course.model';
 import { Batch } from '../models/Batch.model';
 import { UserSession } from '../models/UserSession.model';
+import { loadStudentBatches } from '../services/studentBatches.service';
 import { AuthRequest } from '../middleware/auth.middleware';
 import {
   getErrorMessage,
@@ -121,7 +122,12 @@ export const getUsers = async (req: AuthRequest, res: Response): Promise<void> =
     }
 
     const users = await User.find(query).populate('enrolledCourse', 'title').sort({ createdAt: -1 });
-    res.json({ success: true, users });
+    const memberships = await loadStudentBatches(users.map(user => String(user._id)));
+    res.json({ success: true, users: users.map(user => {
+      const batches = memberships.get(String(user._id))!;
+      return { ...user.toObject(), currentBatches: batches.currentBatches,
+        previousBatches: batches.previousBatches, transfers: batches.transfers, lastTransferAt: batches.lastTransferAt };
+    }) });
   } catch (err) {
     res.status(500).json({ success: false, message: getErrorMessage(err) });
   }

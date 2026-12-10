@@ -24,6 +24,7 @@ export interface IRecordedLecture extends Document {
   archivedAt?: Date;
   mediaRevision?: string;
   fullVideoCreditRequired?: boolean;
+  attendanceThresholdPercent?: number;
   uploadedBy: mongoose.Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
@@ -50,6 +51,7 @@ const recordedLectureSchema = new Schema<IRecordedLecture>(
     archivedAt: Date,
     mediaRevision: String,
     fullVideoCreditRequired: Boolean,
+    attendanceThresholdPercent: Number,
     uploadedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
   },
   { timestamps: true }

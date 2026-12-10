@@ -1,4 +1,5 @@
 import type { IAttendance } from '../models/Attendance.model';
+import { config } from '../config/env';
 import { attendanceScope, finishedForAttendance, isCancelledClass } from './attendanceScope.service';
 import { attendanceCreditSource, earnedRecordingClasses } from './recordedAttendance.service';
 
@@ -7,6 +8,7 @@ interface ClassForAttendance {
   batch: unknown;
   status: string;
   scheduledAt: Date;
+  startedAt?: Date;
   endedAt?: Date;
   archivedAt?: Date;
   zoomAttendanceSyncStatus?: string;
@@ -27,6 +29,7 @@ interface AttendanceRow<C extends ClassForAttendance = ClassForAttendance, A ext
   upcoming: boolean;
   cancelled: boolean;
   manual: boolean;
+  historicalUnverified: boolean;
 }
 
 const isManual = (row?: StoredAttendance) =>
@@ -43,7 +46,8 @@ export const calculateAttendance = <C extends ClassForAttendance, A extends Stor
   records: A[],
   earnedRecordingIds: ReadonlySet<string>,
   datedClassIds: ReadonlySet<string>,
-  now = Date.now()
+  now = Date.now(),
+  historyCutoff = config.attendanceHistoryCutoff
 ) => {
   const byClass = new Map<string, A>();
   for (const record of records) {
@@ -85,7 +89,11 @@ export const calculateAttendance = <C extends ClassForAttendance, A extends Stor
 
     const creditSource = verifiedCredit ??
       (historicalCredit ? 'legacy' : null);
-    return { classId, cls, record, liveStatus, recorded, creditSource, completed, upcoming, cancelled, manual };
+    const historicalUnverified = completed && !creditSource &&
+      (liveStatus === 'pending' || liveStatus === 'unresolved') &&
+      historyCutoff !== undefined && +(cls.startedAt ?? cls.scheduledAt) < historyCutoff;
+    return { classId, cls, record, liveStatus, recorded, creditSource, completed, upcoming, cancelled, manual,
+      historicalUnverified };
   });
 
   return { rows, summary: summarizeAttendance(rows) };
@@ -107,6 +115,10 @@ export const summarizeAttendance = (rows: AttendanceRow[]) => {
     row => !row.creditSource && row.liveStatus === 'absent'
   ).length;
   const eligibleOverallClasses = coveredClasses + confirmedUncoveredClasses;
+  const unverified = completed.filter(row => !row.creditSource &&
+    (row.liveStatus === 'pending' || row.liveStatus === 'unresolved'));
+  const historicalUnverifiedClasses = unverified.filter(row => row.historicalUnverified).length;
+  const overallCoverageClasses = completed.length - historicalUnverifiedClasses;
   const verifiedLiveClasses = liveAttended + liveAbsent;
   const percent = (numerator: number, denominator: number) =>
     denominator ? Math.round(numerator / denominator * 100) : 0;
@@ -117,6 +129,7 @@ export const summarizeAttendance = (rows: AttendanceRow[]) => {
     cancelledClasses: rows.filter(row => row.cancelled).length,
     verifiedLiveClasses,
     eligibleOverallClasses,
+    overallCoverageClasses,
     liveAttended,
     liveAbsent,
     recordedAttended,
@@ -125,17 +138,19 @@ export const summarizeAttendance = (rows: AttendanceRow[]) => {
     coveredClasses,
     pendingClasses: completed.filter(row => row.liveStatus === 'pending').length,
     unresolvedClasses: completed.filter(row => row.liveStatus === 'unresolved').length,
-    unverifiedUncoveredClasses: completed.filter(row => !row.creditSource &&
-      (row.liveStatus === 'pending' || row.liveStatus === 'unresolved')).length,
+    unverifiedUncoveredClasses: unverified.length,
+    pendingVerificationClasses: unverified.length - historicalUnverifiedClasses,
+    historicalUnverifiedClasses,
     manualAttendanceCount: completed.filter(row => row.manual).length,
     liveAttendancePercentage: percent(liveAttended, verifiedLiveClasses),
     recordedAttendancePercentage: percent(recordedAttended, completed.length),
-    overallCoveragePercentage: percent(coveredClasses, eligibleOverallClasses),
+    overallCoveragePercentage: percent(coveredClasses, overallCoverageClasses),
+    certificateAttendancePercentage: percent(coveredClasses, eligibleOverallClasses),
   };
 };
 
 export const attendanceMeetsCertificateRequirement = (summary: ReturnType<typeof summarizeAttendance>, threshold = 70) =>
-  summary.finishedClasses > 0 && summary.overallCoveragePercentage >= threshold && summary.unverifiedUncoveredClasses === 0;
+  summary.finishedClasses > 0 && summary.certificateAttendancePercentage >= threshold && summary.unverifiedUncoveredClasses === 0;
 
 export const loadStudentAttendance = async (student: string) => {
   const scope = await attendanceScope(student);
@@ -156,4 +171,5 @@ export const publicAttendanceRow = (row: AttendanceRow) => ({
   completed: row.completed,
   upcoming: row.upcoming,
   cancelled: row.cancelled,
+  historicalUnverified: row.historicalUnverified,
 });

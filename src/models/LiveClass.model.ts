@@ -15,6 +15,9 @@ export interface ILiveClass extends Document {
   zoomAttendanceLastAttemptAt?: Date;
   zoomAttendanceNextAttemptAt?: Date;
   zoomAttendanceAttempts?: number;
+  zoomAttendancePolicyAttempts?: number;
+  attendanceThresholdPercent?: number;
+  zoomAttendanceLearnerReview?: Array<{ student: string; reason: string }>;
   zoomAttendanceFailure?: string;
   zoomAttendanceLeaseUntil?: Date;
   zoomAttendanceLeaseToken?: string;
@@ -74,6 +77,9 @@ const liveClassSchema = new Schema<ILiveClass>(
     },
     zoomAttendanceNextAttemptAt: Date,
     zoomAttendanceAttempts: Number,
+    zoomAttendancePolicyAttempts: Number,
+    attendanceThresholdPercent: Number,
+    zoomAttendanceLearnerReview: { type: [{ _id: false, student: String, reason: String }], select: false },
     zoomAttendanceFailure: String,
     zoomAttendanceLeaseUntil: Date,
     zoomAttendanceLeaseToken: { type: String, select: false },

@@ -7,17 +7,16 @@ type RecordingLink = Pick<IRecordedLecture, '_id' | 'liveClass' | 'fullVideoCred
 
 export const earnedRecordingClasses = (
   progress: ProgressEvidence[], recordings: RecordingLink[],
-  historical: Pick<IAttendance, 'liveClass' | 'status' | 'attendanceSource'>[] = []
+  historical: Pick<IAttendance, 'liveClass' | 'status' | 'attendanceSource' | 'historicalRecordedCredit'>[] = []
 ): Set<string> => {
   const linkedClasses = new Map(recordings.filter(row => row.liveClass && !row.fullVideoCreditRequired).map(row => [String(row._id), row.liveClass!]));
   const result = new Set(historical
-    .filter(row => row.status === 'present' && row.attendanceSource === 'recorded')
+    .filter(row => row.historicalRecordedCredit || (row.status === 'present' && row.attendanceSource === 'recorded'))
     .map(row => String(row.liveClass)));
   for (const row of progress) {
-    if (!row.isCompleted) continue;
     const classId = row.recordingAttendanceEarnedAt && row.attendanceClass
       ? row.attendanceClass
-      : !row.verifiedPlaybackProtocol ? linkedClasses.get(String(row.lecture)) : undefined;
+      : row.isCompleted && !row.verifiedPlaybackProtocol ? linkedClasses.get(String(row.lecture)) : undefined;
     if (classId) result.add(String(classId));
   }
   return result;

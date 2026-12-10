@@ -177,6 +177,25 @@ test('server persists original-class credit at 100% and retries do not duplicate
   assert.equal(fixture.writes(), 1);
 });
 
+test('a new recording earns one attendance credit at 30% without marking the full video complete', async t => {
+  const fixture = databaseFixture(t, coverageSeed(29));
+  fixture.replace({ attendanceThresholdPercent: 30 });
+  const { playbackToken } = await startRecordingPlayback(studentId, fixture.lecture(), classId);
+  fixture.advance(1200);
+  const before = [event(1, 0, 29, 'play'), event(2, 900, 29.9)];
+  const partial = await saveRecordingPlayback(studentId, lectureId, playbackToken, before);
+  assert.equal(partial.progress.recordingAttendanceEarnedAt, undefined);
+  const boundary = [event(3, 1000, 30)];
+  const earned = await saveRecordingPlayback(studentId, lectureId, playbackToken, boundary);
+  assert.equal(earned.coverage.completionPercentage, 30);
+  assert.equal(earned.progress.isCompleted, false);
+  assert.ok(earned.progress.recordingAttendanceEarnedAt);
+  assert.deepEqual([...earnedRecordingClasses([earned.progress], [])], [classId]);
+  const retry = await saveRecordingPlayback(studentId, lectureId, playbackToken, boundary);
+  assert.equal(+retry.progress.recordingAttendanceEarnedAt, +earned.progress.recordingAttendanceEarnedAt);
+  assert.equal(fixture.writes(), 2);
+});
+
 test('replaced media rejects a stale session and keeps previously earned class credit', async t => {
   const earlierCredit = { lecture: lectureId, isCompleted: true, verifiedWatchSeconds: 600, attendanceClass: classId,
     recordingAttendanceEarnedAt: new Date('2025-01-15'), verifiedPlaybackProtocol: true };

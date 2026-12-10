@@ -1,4 +1,5 @@
 import { archiveLiveClass } from '../services/attendanceArchive.service';
+import { NEW_ATTENDANCE_PERCENT } from '../services/attendancePolicy';
 import { ZoomRegistration } from '../models/ZoomRegistration.model';
 import { config } from '../config/env';
 import mongoose from 'mongoose';
@@ -284,7 +285,7 @@ const syncLiveClassesForCurriculum = async (curriculum: any, modules: any[], adm
           if (!updatedLiveClass) throw new Error('Class changed while saving. Reload the curriculum and retry.');
           await syncRecordedLectureForLiveClass(updatedLiveClass);
         } else {
-          const liveClass = await LiveClass.create(payload);
+          const liveClass = await LiveClass.create({ ...payload, attendanceThresholdPercent: NEW_ATTENDANCE_PERCENT });
           await syncRecordedLectureForLiveClass(liveClass);
           topic.liveClassId = liveClass._id;
         }

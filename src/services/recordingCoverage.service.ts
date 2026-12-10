@@ -23,7 +23,8 @@ export const mergeWatchedRanges = (ranges: number[][], durationUs: number): Watc
 export const recordingCoverage = (
   previous: StoredCoverage | null | undefined,
   mediaVersion: string,
-  durationUs?: number | null
+  durationUs?: number | null,
+  attendanceThresholdPercent?: number,
 ) => {
   const sameMedia = previous?.coverageMediaVersion === mediaVersion;
   const duration = durationUs === undefined ? (sameMedia ? previous?.coverageDurationUs : undefined) : durationUs;
@@ -37,7 +38,7 @@ export const recordingCoverage = (
   }
   const completed = Boolean(duration && nextMissingUs >= duration && covered === duration);
   return {
-    coveragePolicy: 'full_video' as const,
+    coveragePolicy: attendanceThresholdPercent ? 'verified_percentage' as const : 'full_video' as const,
     durationSeconds: duration ? duration / CONTENT_UNITS_PER_SECOND : null,
     uniqueWatchedSeconds: covered / CONTENT_UNITS_PER_SECOND,
     completionPercentage: duration ? completed ? 100 : Math.min(99.99, Math.floor(covered / duration * 10_000) / 100) : null,

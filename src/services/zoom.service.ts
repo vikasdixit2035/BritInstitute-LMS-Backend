@@ -1155,6 +1155,7 @@ export interface ZoomPastParticipant {
   id?: string;
   user_id?: string;
   registrant_id?: string;
+  status?: 'in_meeting' | 'in_waiting_room';
   name?: string;
   user_email?: string;
   join_time?: string;
@@ -1179,7 +1180,7 @@ export const getZoomPastParticipants = async (
   let nextPageToken = '';
 
   do {
-    const params = new URLSearchParams({ page_size: '300' });
+    const params = new URLSearchParams({ page_size: '300', include_fields: 'registrant_id' });
     if (nextPageToken) {
       params.set('next_page_token', nextPageToken);
     }

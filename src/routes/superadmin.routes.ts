@@ -1,6 +1,7 @@
 import { getZoomAttendanceReview, retryZoomAttendance, verifyZoomIdentity } from '../controllers/zoomAttendanceReview.controller';
 import { Router } from 'express';
 import { protect } from '../middleware/auth.middleware';
+import { exportEngagement, getEngagementDetails, getEngagementSummary, getLearnerEngagement, verifyMentoringAttendance } from '../controllers/learnerEngagement.controller';
 import { superAdminOnly } from '../middleware/admin.middleware';
 
 import {
@@ -20,6 +21,11 @@ const router = Router();
 router.use(protect, superAdminOnly);
 
 router.get('/stats', getSuperAdminStats);
+router.get('/engagement', getLearnerEngagement);
+router.get('/engagement/summary', getEngagementSummary);
+router.get('/engagement/export', exportEngagement);
+router.get('/engagement/students/:studentId', getEngagementDetails);
+router.put('/engagement/mentoring/:bookingId', verifyMentoringAttendance);
 
 router.get('/teachers', getTeachers);
 router.post('/teachers', createTeacher);

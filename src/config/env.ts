@@ -1,6 +1,9 @@
 import dotenv from 'dotenv';
 dotenv.config();
 
+const attendanceCutoff = process.env.ATTENDANCE_HISTORY_CUTOFF?.trim();
+const attendanceCutoffTime = attendanceCutoff ? Date.parse(attendanceCutoff) : NaN;
+
 export const config = {
   port: process.env.PORT || 5001,
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -10,6 +13,11 @@ export const config = {
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
   frontendUrl: process.env.FRONTEND_URL || 'http://localhost:5173',
   inactivityTimeoutMinutes: Number(process.env.INACTIVITY_TIMEOUT_MINUTES || 30),
+  engagementHolidays: (process.env.ENGAGEMENT_HOLIDAYS ?? '').split(',').map(value => value.trim())
+    .filter(value => /^\d{4}-\d{2}-\d{2}$/.test(value)),
+  zoomMentoringAttendanceFrom: process.env.ZOOM_MENTORING_ATTENDANCE_FROM?.trim(),
+  attendanceHistoryCutoff: Number.isFinite(attendanceCutoffTime) &&
+    new Date(attendanceCutoffTime).toISOString() === attendanceCutoff ? attendanceCutoffTime : undefined,
   resendApiKey: process.env.RESEND_API_KEY?.trim() || '',
   zoom: {
     accountId: process.env.ZOOM_ACCOUNT_ID?.trim() || '',

@@ -16,7 +16,7 @@ export const buildStudentAttendanceReport = async (studentId: string, batchId?: 
       { batch: { $in: [...data.currentIds] } },
       { liveClass: { $in: scoped.map(row => row.classId) } },
       { _id: { $in: data.historicalLectureIds } },
-    ] }).select('_id title liveClass batch recordingStatus recordingSource videoUrl videoType zoomRecordingFileId mediaRevision archivedAt order').sort({ order: 1 }).lean(),
+    ] }).select('_id title liveClass batch recordingStatus recordingSource videoUrl videoType zoomRecordingFileId mediaRevision archivedAt order attendanceThresholdPercent').sort({ order: 1 }).lean(),
   ]);
   const progressByLecture = new Map(data.progressRecords.map(row => [String(row.lecture), row]));
   const batchNames = new Map(batches.map(batch => [String(batch._id), batch.name]));
@@ -30,7 +30,7 @@ export const buildStudentAttendanceReport = async (studentId: string, batchId?: 
       batchId: String(recording.batch), title: recording.title, status, available,
       recordingStatus: recording.recordingStatus, watchDuration: progress?.watchDuration ?? 0,
       verifiedWatchSeconds: progress?.verifiedWatchSeconds ?? 0,
-      ...recordingCoverage(progress, recordingMediaVersion(recording)),
+      ...recordingCoverage(progress, recordingMediaVersion(recording), undefined, recording.attendanceThresholdPercent),
       lastPosition: progress?.lastPosition ?? 0, lastProgressUpdate: progress?.updatedAt ?? null,
     };
   });
@@ -64,7 +64,7 @@ export const buildStudentAttendanceReport = async (studentId: string, batchId?: 
       live: { status: row.liveStatus, verifiedDurationSeconds: null, canEdit: row.completed },
       recording: recording ? {
         lectureId: recording.lectureId, title: recording.title, status: recording.recordingStatus,
-        viewingStatus: row.recorded ? 'completed' : recording.status,
+        viewingStatus: recording.status,
         reportedWatchSeconds: recording.watchDuration,
         verifiedWatchSeconds: recording.verifiedWatchSeconds,
         durationSeconds: recording.durationSeconds,
@@ -72,7 +72,7 @@ export const buildStudentAttendanceReport = async (studentId: string, batchId?: 
         completionPercentage: recording.completionPercentage,
         historicalCompletion: recording.historicalCompletion,
         lastPositionSeconds: recording.lastPosition,
-        isCompleted: recording.status === 'completed' || row.recorded,
+        isCompleted: recording.status === 'completed',
         progressUpdatedAt: recording.lastProgressUpdate,
       } : null,
       overallCoverage: row.cancelled ? 'cancelled' : row.creditSource ? 'completed' :
@@ -80,7 +80,9 @@ export const buildStudentAttendanceReport = async (studentId: string, batchId?: 
     };
   });
   return {
-    studentId, attendanceRevision, batches, scope: batchId ? 'batch' : 'current-and-historical-batches',
+    studentId, attendanceRevision, batches,
+    currentBatches: batches.filter(batch => data.currentIds.has(String(batch._id))),
+    scope: batchId ? 'batch' : 'current-and-historical-batches',
     summary: {
       ...summary,
       totalConductedClasses: summary.finishedClasses,

@@ -46,6 +46,17 @@ export const attendanceScope = async (student: string) => {
     if (hasDatedEnrollment) datedClassIds.add(id);
     if (evidence.has(id)) return true;
     if (cls.archivedAt && !isCancelledClass(cls) && cls.status !== 'ended') return false;
+    // Current batch students must see active and upcoming classes.
+    if (
+      currentIds.has(batchId) &&
+      !archivedAt &&
+      !cls.archivedAt &&
+      (cls.status === 'live' || cls.status === 'scheduled')
+    ) {
+      return true;
+    }
+
+    // Preserve historical enrollment boundaries.
     return hasDatedEnrollment || (currentIds.has(batchId) && !activeDatedBatchIds.has(batchId));
   });
   return {

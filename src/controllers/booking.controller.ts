@@ -1,4 +1,5 @@
-import { Response } from 'express';
+import { Request, Response } from 'express';
+import { BookingApprovalClaims, latestConfirmationId, verifyBookingApprovalToken } from '../services/bookingApprovalLink';
 import { AuthRequest } from '../middleware/auth.middleware';
 import { Booking } from '../models/Booking.model';
 import { User } from '../models/User.model';
@@ -8,6 +9,7 @@ import {
   createBookingEmails,
   dispatchBookingEmails,
   resetBookingReminders,
+  refreshBookingApprovalRequest,
   createLifecycleEmail,
 } from '../services/bookingEmail.service';
 
@@ -616,6 +618,7 @@ if (dailyBookingCount >= MAX_DAILY_BOOKINGS) {
     booking.dateTime = startTime;
     booking.duration = duration;
     booking.status = 'pending';
+    refreshBookingApprovalRequest(booking);
     if (scheduleChanged) resetBookingReminders(booking);
     await booking.save();
 
@@ -648,10 +651,14 @@ export const adminGetBookings = async (_req: AuthRequest, res: Response): Promis
 };
 
 // Update booking status and Zoom meeting details (admin/teacher)
-export const adminUpdateBooking = async (req: AuthRequest, res: Response): Promise<void> => {
+const updateBooking = async (
+  req: Request, res: Response, emailApproval?: BookingApprovalClaims
+): Promise<void> => {
+  let createdZoomMeetingId: string | undefined;
   try {
-    const { id } = req.params;
-    const { status, meetingLink } = req.body;
+    const id = emailApproval ? emailApproval.id : req.params.id;
+    const body = emailApproval ? { status: 'accepted' } : req.body;
+    const { status, meetingLink } = body;
 
     const booking = await Booking.findById(id).select('+emailNotifications');
     if (!booking) {
@@ -659,13 +666,35 @@ export const adminUpdateBooking = async (req: AuthRequest, res: Response): Promi
       return;
     }
 
-    const nextTopic = req.body.topic !== undefined ? String(req.body.topic || '').trim() : booking.topic;
-    const nextStartTime = req.body.dateTime !== undefined ? parseSessionStartTime(req.body.dateTime) : booking.dateTime;
-    const nextDuration = req.body.duration !== undefined ? parseDuration(req.body.duration, booking.duration || DEFAULT_SLOT_MINUTES) : booking.duration || DEFAULT_SLOT_MINUTES;
-    const nextStatus = status || booking.status;
-    const nextMentor = String(req.body.mentor || booking.mentor);
+    if (emailApproval) {
+      if (latestConfirmationId(booking) !== emailApproval.emailId ||
+          booking.dateTime.getTime() !== emailApproval.exp ||
+          booking.dateTime <= new Date()) {
+        approvalPage(res, 409, 'This approval link is no longer valid. Please use the latest email.');
+        return;
+      }
+      if (booking.status === 'accepted') {
+        approvalPage(res, 200, 'Session already accepted.');
+        return;
+      }
+      if (booking.status !== 'pending') {
+        approvalPage(res, 409, 'This session is no longer pending.');
+        return;
+      }
+    }
 
-    if (req.body.topic !== undefined) {
+    const requestDetailsChanged =
+      (body.topic !== undefined && String(body.topic || '').trim() !== booking.topic) ||
+      (body.mentor !== undefined && String(body.mentor) !== String(booking.mentor)) ||
+      (body.duration !== undefined && parseDuration(body.duration) !== booking.duration);
+
+    const nextTopic = body.topic !== undefined ? String(body.topic || '').trim() : booking.topic;
+    const nextStartTime = body.dateTime !== undefined ? parseSessionStartTime(body.dateTime) : booking.dateTime;
+    const nextDuration = body.duration !== undefined ? parseDuration(body.duration, booking.duration || DEFAULT_SLOT_MINUTES) : booking.duration || DEFAULT_SLOT_MINUTES;
+    const nextStatus = status || booking.status;
+    const nextMentor = String(body.mentor || booking.mentor);
+
+    if (body.topic !== undefined) {
       if (!nextTopic) {
         res.status(400).json({ success: false, message: 'Topic is required' });
         return;
@@ -749,7 +778,7 @@ if (BOOKING_SLOT_STATUSES.includes(nextStatus)) {
   }
 }
 
-    if (req.body.mentor !== undefined) {
+    if (body.mentor !== undefined) {
       const mentorExists = await User.findOne({ _id: nextMentor, role: { $in: ['teacher', 'admin', 'superadmin'] }, isActive: true });
       if (!mentorExists) {
         res.status(404).json({ success: false, message: 'Teacher or admin not found' });
@@ -789,6 +818,7 @@ if (BOOKING_SLOT_STATUSES.includes(nextStatus)) {
           startTime: booking.dateTime,
           duration: booking.duration || 30,
         });
+        createdZoomMeetingId = String(zoomMeeting.id);
         booking.meetingLink = zoomMeeting.join_url;
         booking.zoomMeetingId = String(zoomMeeting.id);
         booking.zoomStartUrl = zoomMeeting.start_url;
@@ -845,15 +875,73 @@ if (
 }
 
 
+    if (booking.status === 'pending' &&
+        (previousStatus !== 'pending' || scheduleChanged || requestDetailsChanged)) {
+      refreshBookingApprovalRequest(booking);
+    }
     if (scheduleChanged) resetBookingReminders(booking);
     await booking.save();
+    createdZoomMeetingId = undefined;
     dispatchBookingEmails(String(booking._id));
+    if (emailApproval) {
+      approvalPage(res, 200, 'Session accepted successfully. The student confirmation email has been queued.');
+      return;
+    }
     const populatedBooking = await populateBooking(String(booking._id));
     res.json({ success: true, booking: populatedBooking });
   } catch (err) {
+    if (err instanceof Error && err.name === 'VersionError') {
+      if (createdZoomMeetingId) {
+        try { await deleteZoomMeeting(createdZoomMeetingId); }
+        catch { console.error('Concurrent approval: unused Zoom meeting cleanup failed', createdZoomMeetingId); }
+      }
+      if (emailApproval) {
+        approvalPage(res, 409, 'The booking changed while being approved. Reopen the latest email and try again.');
+      } else {
+        res.status(409).json({ success: false, message: 'The booking changed. Refresh and try again.' });
+      }
+      return;
+    }
+    if (emailApproval) {
+      approvalPage(res, 500, 'Unable to accept this session. Check its status in the LMS before trying again.');
+      return;
+    }
     sendBookingError(res, err, 'Unable to update appointment. Please try again.');
   }
 };
+
+// GET never approves a booking: email link scanners may automatically visit it.
+const approvalPage = (res: Response, status: number, message: string, token?: string): void => {
+  res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
+  // The optional token is included only after verification of its URL-safe alphabet.
+  res.status(status).type('html').send(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Brit Institute | Session approval</title></head>
+<body><main><h1>Brit Institute</h1><h2>Mentoring Session</h2><p>${message}</p>
+${token ? `<form method="post" action="?"><input type="hidden" name="token" value="${token}"><button type="submit">Confirm &amp; Accept Session</button></form>` : ''}
+</main></body></html>`);
+};
+
+export const showBookingEmailApproval = (req: Request, res: Response): void => {
+  const token = req.query.token;
+  if (typeof token !== 'string' || !verifyBookingApprovalToken(token)) {
+    approvalPage(res, 400, 'Invalid or expired approval link.');
+    return;
+  }
+  approvalPage(res, 200, 'Confirm that you want to accept this mentoring session.', token);
+};
+
+export const acceptBookingFromEmail = async (req: Request, res: Response): Promise<void> => {
+  res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
+  const claims = verifyBookingApprovalToken(req.body?.token);
+  if (!claims) {
+    approvalPage(res, 400, 'Invalid or expired approval link.');
+    return;
+  }
+  await updateBooking(req, res, claims);
+};
+
+export const adminUpdateBooking = (req: AuthRequest, res: Response): Promise<void> =>
+  updateBooking(req, res);
 
 
 export const submitBookingFeedback = async (

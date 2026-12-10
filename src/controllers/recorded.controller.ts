@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { NEW_ATTENDANCE_PERCENT } from '../services/attendancePolicy';
 import mongoose from 'mongoose';
 import { Response } from 'express';
 import jwt from 'jsonwebtoken';
@@ -106,7 +107,7 @@ const toClientLecture = (lecture: { toObject: () => any }) => {
   return {
     ...data,
     attendanceTrackingSupported: isZoomRecording || /\.mp4(?:$|[?#])/i.test(data.videoUrl),
-    coveragePolicy: 'full_video',
+    coveragePolicy: data.attendanceThresholdPercent ? 'verified_percentage' : 'full_video',
     isPlayable: !isZoomRecording || (data.recordingStatus === 'available' && Boolean(data.zoomDownloadUrl)),
   };
 };
@@ -148,6 +149,7 @@ export const createRecordedLecture = async (req: AuthRequest, res: Response): Pr
       }
     }
     const lecture = await RecordedLecture.create({
+      attendanceThresholdPercent: NEW_ATTENDANCE_PERCENT,
       ...(liveClassId ? { liveClass: liveClassId, fullVideoCreditRequired: true } : {}),
       batch, title, description: description || '', videoUrl, videoType: videoType || 'other',
       recordingSource: 'manual',
@@ -208,7 +210,7 @@ export const getStudentLectures = async (req: AuthRequest, res: Response): Promi
     const enriched = visibleLectures.map(lecture => ({
       ...toStudentLecture(lecture),
       ...publicProgress(byLecture.get(String(lecture._id))),
-      ...recordingCoverage(byLecture.get(String(lecture._id)), recordingMediaVersion(lecture)),
+      ...recordingCoverage(byLecture.get(String(lecture._id)), recordingMediaVersion(lecture), undefined, lecture.attendanceThresholdPercent),
     }));
     res.set('Cache-Control', 'private, no-store');
     res.json({ success: true, lectures: enriched });
@@ -319,7 +321,8 @@ export const updateProgress = async (req: AuthRequest, res: Response): Promise<v
     });
     const progress = await LectureProgress.findOne(key).lean();
     res.set('Cache-Control', 'private, no-store').json({
-      success: true, progress: { ...publicProgress(progress, true), ...recordingCoverage(progress, recordingMediaVersion(lecture)) }, tracking: 'session_required',
+      success: true, progress: { ...publicProgress(progress, true),
+        ...recordingCoverage(progress, recordingMediaVersion(lecture), undefined, lecture.attendanceThresholdPercent) }, tracking: 'session_required',
     });
   } catch (error) {
     sendRecordingError(res, error, 'Unable to save playback progress');
