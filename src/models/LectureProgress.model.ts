@@ -6,6 +6,7 @@ export interface ILectureProgress extends Document {
  attendanceClass?: mongoose.Types.ObjectId;
  recordingAttendanceEarnedAt?: Date;
  attendanceRevisionAt?: Date;
+ lastWatchedAt?: Date;
  coverageMediaVersion?: string;
  coverageDurationUs?: number;
  watchedRanges?: number[][];
@@ -22,6 +23,7 @@ const lectureProgressSchema = new Schema<ILectureProgress>({
  attendanceClass: {type: Schema.Types.ObjectId, ref: 'LiveClass'},
  recordingAttendanceEarnedAt: Date,
  attendanceRevisionAt: Date,
+ lastWatchedAt: Date,
  coverageMediaVersion: String,
  coverageDurationUs: Number,
  watchedRanges: {type: [[Number]], default: undefined},

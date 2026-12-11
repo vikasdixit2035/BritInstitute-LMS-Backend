@@ -1,6 +1,7 @@
 import { Schema, model } from 'mongoose';
 
 export const engagementStatuses = ['active', 'inactive', 'highly_inactive', 'critical', 'pending_verification'] as const;
+export const inactiveReasons = ['no_activity', 'low_attendance', 'both'] as const;
 export type EngagementStatus = typeof engagementStatuses[number];
 
 const batch = new Schema({ id: String, name: String }, { _id: false });
@@ -12,6 +13,7 @@ const schema = new Schema({
   missedClasses: Number, overallCoveragePercentage: Number,
   liveAttendancePercentage: Number, recordedAttendancePercentage: Number,
   status: { type: String, enum: engagementStatuses, required: true },
+  inactiveReason: { type: String, enum: inactiveReasons, default: null },
   inactiveDays: Number, inactiveSince: Date,
   evaluatedAt: { type: Date, required: true },
   notificationLevel: Number,
@@ -19,6 +21,8 @@ const schema = new Schema({
 });
 schema.index({ status: 1, inactiveDays: -1, _id: 1 });
 schema.index({ 'currentBatches.id': 1, status: 1, inactiveDays: -1, _id: 1 });
+
+schema.index({ inactiveReason: 1, inactiveDays: -1, _id: 1 });
 
 export const LearnerEngagement = model('LearnerEngagement', schema);
 

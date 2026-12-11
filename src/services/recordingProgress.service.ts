@@ -217,6 +217,7 @@ export const saveRecordingPlayback = async (
         batch: lecture.batch,
         lastPosition: cursor.position,
         verifiedPlaybackProtocol: true,
+        ...(ranges.length ? { lastWatchedAt: now } : {}),
         ...((totals.isCompleted && !previous?.isCompleted) ||
           (earnedAt && !previous?.recordingAttendanceEarnedAt) ||
           (attendanceClass && !previous?.attendanceClass) ? { attendanceRevisionAt: now } : {}),
