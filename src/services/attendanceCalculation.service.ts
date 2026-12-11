@@ -1,6 +1,6 @@
 import type { IAttendance } from '../models/Attendance.model';
 import { config } from '../config/env';
-import { attendanceScope, finishedForAttendance, isCancelledClass } from './attendanceScope.service';
+import { attendanceCompletionTime, attendanceReconciliationWindowMs, attendanceScope, finishedForAttendance, isCancelledClass } from './attendanceScope.service';
 import { attendanceCreditSource, earnedRecordingClasses } from './recordedAttendance.service';
 
 interface ClassForAttendance {
@@ -10,12 +10,15 @@ interface ClassForAttendance {
   scheduledAt: Date;
   startedAt?: Date;
   endedAt?: Date;
+  duration?: number;
   archivedAt?: Date;
   zoomAttendanceSyncStatus?: string;
+  zoomAttendanceFinalizedAt?: Date;
+  zoomAttendancePreviouslyCompleted?: boolean;
 }
 
 type StoredAttendance = Pick<IAttendance,
-  'liveClass' | 'status' | 'attendanceSource' | 'isManualOverride' | 'markedAt' | 'manualMarkedAt' | 'updatedAt'>;
+  'liveClass' | 'status' | 'attendanceSource' | 'isManualOverride' | 'markedAt' | 'manualMarkedAt' | 'updatedAt' | 'zoomVerifiedAbsentAt'>;
 export type LiveAttendanceStatus = 'present' | 'absent' | 'pending' | 'unresolved' | 'cancelled';
 
 interface AttendanceRow<C extends ClassForAttendance = ClassForAttendance, A extends StoredAttendance = StoredAttendance> {
@@ -71,9 +74,12 @@ export const calculateAttendance = <C extends ClassForAttendance, A extends Stor
     if (completed) {
       if (record && manual) liveStatus = record.status;
       else if (record?.status === 'present' && record.attendanceSource === 'live') liveStatus = 'present';
-      else if (record?.status === 'absent' && record.attendanceSource !== 'recorded' &&
-          cls.zoomAttendanceSyncStatus === 'completed' && datedClassIds.has(classId)) liveStatus = 'absent';
-      else if (!['pending', 'syncing', 'failed'].includes(cls.zoomAttendanceSyncStatus ?? '')) liveStatus = 'unresolved';
+      else if (record?.zoomVerifiedAbsentAt) liveStatus = 'absent';
+      else if (record?.status === 'absent' && (record.attendanceSource === 'live' || (record.attendanceSource !== 'recorded' &&
+          (cls.zoomAttendanceSyncStatus === 'completed' || cls.zoomAttendancePreviouslyCompleted) && datedClassIds.has(classId)))) liveStatus = 'absent';
+      else if (cls.zoomAttendanceFinalizedAt ||
+        (cls.duration !== undefined && now >= attendanceCompletionTime(cls) + attendanceReconciliationWindowMs) ||
+        !['pending', 'syncing', 'failed'].includes(cls.zoomAttendanceSyncStatus ?? '')) liveStatus = 'unresolved';
     }
     const recorded = completed && earnedRecordingIds.has(classId);
     const historicalCredit = completed &&

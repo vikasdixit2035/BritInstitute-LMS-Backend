@@ -1,5 +1,5 @@
 import { ILiveClass, LiveClass } from '../models/LiveClass.model';
-import { listZoomPastOccurrences, ZoomPastOccurrence } from './zoom.service';
+import { listZoomPastOccurrences, ZoomApiError, ZoomPastOccurrence } from './zoom.service';
 
 const earlyAllowance = 30 * 60_000;
 const lateAllowance = 2 * 60 * 60_000;
@@ -36,18 +36,20 @@ const occurrenceCandidates = async (meetingId: string, occurrence: ZoomPastOccur
 
 export const reconcileZoomOccurrence = async (
   meetingId: string, occurrence: ZoomPastOccurrence, endTime?: string,
-  expectedClassId?: string, leaseToken?: string
+  expectedClassId?: string, leaseToken?: string, rejectedUuid?: string
 ) => {
   const candidates = await occurrenceCandidates(meetingId, occurrence);
   if (candidates.length !== 1) return null;
   const cls = candidates[0];
   if (expectedClassId && String(cls._id) !== expectedClassId) return null;
   if ((cls.zoomOccurrenceVerifiedAt || cls.zoomAttendanceSyncStatus === 'completed') &&
-      cls.zoomMeetingUuid && cls.zoomMeetingUuid !== occurrence.uuid) return null;
+      cls.zoomMeetingUuid && cls.zoomMeetingUuid !== occurrence.uuid &&
+      !(leaseToken && cls.zoomMeetingUuid === rejectedUuid && cls.zoomAttendanceSyncStatus !== 'completed')) return null;
   if (cls.zoomOccurrenceVerifiedAt && cls.zoomMeetingUuid === occurrence.uuid && cls.status === 'ended') return cls;
 
   const startedAt = new Date(occurrence.start_time);
-  const endedAt = endTime ? new Date(endTime) : new Date();
+  const endedAt = endTime ? new Date(endTime) :
+    new Date(Math.min(Date.now(), +startedAt + cls.duration * 60_000));
   if (+endedAt < +startedAt || +endedAt > Date.now() + 300_000 || !Number.isFinite(+endedAt)) return null;
 
   return LiveClass.findOneAndUpdate(
@@ -66,7 +68,7 @@ export const reconcileZoomOccurrence = async (
         status: 'ended',
         startedAt,
         endedAt: endTime || !cls.endedAt || +cls.endedAt < +startedAt ? endedAt : cls.endedAt,
-        ...(leaseToken || cls.zoomAttendanceSyncStatus === 'completed' ? {} : {
+        ...(leaseToken || cls.zoomAttendanceFinalizedAt || cls.zoomAttendanceSyncStatus === 'completed' ? {} : {
           zoomAttendanceSyncStatus: 'pending',
           zoomAttendanceNextAttemptAt: new Date(),
         }),
@@ -76,10 +78,46 @@ export const reconcileZoomOccurrence = async (
   );
 };
 
-export const recoverZoomOccurrence = async (cls: ILiveClass, leaseToken: string) => {
-  if (!cls.zoomMeetingId) return null;
-  const occurrence = matchZoomOccurrence(cls, await listZoomPastOccurrences(cls.zoomMeetingId));
-  return occurrence ? reconcileZoomOccurrence(
-    cls.zoomMeetingId, occurrence, undefined, String(cls._id), leaseToken
-  ) : null;
+const meetingIdFromLink = (link: string) => {
+  try {
+    const url = new URL(link);
+    if (url.protocol !== 'https:' || !/(^|\.)zoom\.us$/i.test(url.hostname)) return undefined;
+    return url.pathname.match(/^\/(?:j|s)\/(\d+)(?:\/|$)/)?.[1];
+  } catch {
+    return undefined;
+  }
+};
+
+export const recoverZoomOccurrence = async (cls: ILiveClass, leaseToken: string, rejectedUuid?: string) => {
+  const linkedId = meetingIdFromLink(cls.meetingLink);
+  const ids = [...new Set([cls.zoomMeetingId, linkedId].filter((id): id is string => Boolean(id)))];
+  for (const meetingId of ids) {
+    let instances: ZoomPastOccurrence[];
+    try {
+      instances = await listZoomPastOccurrences(meetingId, true);
+    } catch (error) {
+      if (meetingId === ids.at(-1) || !(error instanceof ZoomApiError) || error.status !== 404) throw error;
+      continue;
+    }
+    const occurrence = matchZoomOccurrence(cls, instances);
+    if (!occurrence || occurrence.uuid === rejectedUuid) continue;
+    const conflicts = await LiveClass.exists({ _id: { $ne: cls._id }, zoomMeetingUuid: occurrence.uuid,
+      zoomOccurrenceVerifiedAt: { $exists: true } });
+    if (conflicts) return null;
+    if (meetingId === cls.zoomMeetingId) return reconcileZoomOccurrence(
+      meetingId, occurrence, undefined, String(cls._id), leaseToken, rejectedUuid
+    );
+    if ((cls.zoomOccurrenceVerifiedAt && cls.zoomMeetingUuid !== rejectedUuid) ||
+        (await occurrenceCandidates(meetingId, occurrence)).length) return null;
+    const start = new Date(occurrence.start_time);
+    return LiveClass.findOneAndUpdate({
+      _id: cls._id, zoomMeetingId: cls.zoomMeetingId ?? null, zoomMeetingUuid: cls.zoomMeetingUuid ?? null,
+      zoomAttendanceLeaseToken: leaseToken, zoomAttendanceLeaseUntil: { $gt: new Date() },
+    }, { $set: {
+      zoomMeetingId: meetingId, zoomMeetingUuid: occurrence.uuid, zoomOccurrenceVerifiedAt: new Date(),
+      status: 'ended', startedAt: start,
+      endedAt: cls.endedAt && cls.endedAt >= start ? cls.endedAt : new Date(Math.min(Date.now(), +start + cls.duration * 60_000)),
+    } }, { new: true });
+  }
+  return null;
 };

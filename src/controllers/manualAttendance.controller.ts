@@ -3,10 +3,71 @@ import { Response } from 'express';
 
 import { AuthRequest } from '../middleware/auth.middleware';
 import { Attendance } from '../models/Attendance.model';
-import { LiveClass } from '../models/LiveClass.model';
+import { ILiveClass, LiveClass } from '../models/LiveClass.model';
 import { finishedForAttendance } from '../services/attendanceScope.service';
-import { getAttendanceRoster } from '../services/attendanceRoster.service';
+import { getAttendanceRoster, loadAttendanceRoster } from '../services/attendanceRoster.service';
+import { confirmedLiveAttendance } from '../services/zoomAttendanceSync.service';
 import { User } from '../models/User.model';
+
+export const saveManualAttendance = async (
+  liveClass: ILiveClass, studentId: string, status: 'present' | 'absent',
+  reason: string, actorId: string, evidence?: string, unresolvedOnly = false, knownLegacyEvidence = false,
+) => {
+  const liveClassId = String(liveClass._id);
+  const now = new Date();
+  const key = { liveClass: liveClassId, student: studentId };
+  const existing = await Attendance.findOne(key).lean();
+  if (unresolvedOnly && existing && confirmedLiveAttendance(existing, knownLegacyEvidence)) return null;
+  const previous = existing ? {
+    status: existing.status, source: existing.attendanceSource, markedAt: existing.markedAt,
+    reason: existing.manualReason, markedBy: existing.manuallyMarkedBy,
+  } : undefined;
+
+  return Attendance.findOneAndUpdate(
+    {
+      ...key,
+      ...(existing ? { _id: existing._id, updatedAt: existing.updatedAt ?? null } : { _id: new mongoose.Types.ObjectId() }),
+    },
+    {
+      $push: { manualCorrections: { status, reason, evidence, markedBy: actorId, markedAt: now, previous } },
+      $set: {
+        batch: liveClass.batch,
+        status,
+        attendanceSource: 'manual',
+        isManualOverride: true,
+        manuallyMarkedBy: actorId,
+        manualMarkedAt: now,
+        manualReason: reason,
+        ...(existing?.attendanceSource === 'recorded' && existing.status === 'present' ? { historicalRecordedCredit: true } : {}),
+        markedAt: now,
+      },
+    },
+    {
+      new: true,
+      upsert: !existing,
+      runValidators: true,
+    }
+  );
+};
+
+export const refreshAttendanceReview = async (classId: string, roster: Set<string>, legacyDated?: Set<string>) => {
+  const legacy = legacyDated?.size ? [{ status: 'absent', attendanceSource: { $ne: 'recorded' },
+    student: { $in: [...legacyDated] } }] : [];
+  const confirmed = await Attendance.find({
+    liveClass: classId,
+    $or: [{ isManualOverride: true }, { attendanceSource: { $in: ['manual', 'live'] } },
+      { zoomVerifiedAbsentAt: { $exists: true } }, ...legacy],
+  }).select('student').lean();
+  const resolved = new Set(confirmed.map(row => String(row.student)));
+  const unresolved = [...roster].filter(id => !resolved.has(id)).length;
+  await LiveClass.updateOne({ _id: classId, zoomAttendanceSyncStatus: { $in: ['review', 'failed', 'pending'] } }, {
+    $set: {
+      zoomAttendanceUnresolvedCount: unresolved,
+      ...(unresolved === 0 ? { zoomAttendanceSyncStatus: 'completed', zoomAttendanceFinalizedAt: new Date() } : {}),
+    },
+    ...(unresolved === 0 ? { $unset: { zoomAttendanceFailure: 1, zoomAttendanceNextAttemptAt: 1 } } : {}),
+  });
+};
 
 export const updateManualAttendance = async (
   req: AuthRequest,
@@ -97,57 +158,15 @@ export const updateManualAttendance = async (
       return;
     }
 
-    const now = new Date();
-    const key = { liveClass: liveClassId, student: studentId };
-    const existing = await Attendance.findOne(key).lean();
-    const previous = existing ? {
-      status: existing.status, source: existing.attendanceSource, markedAt: existing.markedAt,
-      reason: existing.manualReason, markedBy: existing.manuallyMarkedBy,
-    } : undefined;
-
-    const attendance = await Attendance.findOneAndUpdate(
-      {
-        ...key,
-        ...(existing ? { _id: existing._id, updatedAt: existing.updatedAt ?? null } : { _id: new mongoose.Types.ObjectId() }),
-      },
-      {
-        $push: { manualCorrections: { status, reason: reason.trim(), markedBy: req.user.id, markedAt: now, previous } },
-        $set: {
-          batch: liveClass.batch,
-          status,
-          attendanceSource: 'manual',
-          isManualOverride: true,
-          manuallyMarkedBy: req.user.id,
-          manualMarkedAt: now,
-          manualReason: reason.trim(),
-          markedAt: now,
-        },
-      },
-      {
-        new: true,
-        upsert: !existing,
-        runValidators: true,
-      }
-    );
+    const attendance = await saveManualAttendance(liveClass, studentId, status, reason.trim(), req.user.id);
 
     if (!attendance) {
       res.status(409).json({ success: false, message: 'Attendance changed. Reload the report before saving.' });
       return;
     }
 
-    const confirmed = await Attendance.find({
-      liveClass: liveClassId,
-      $or: [{ isManualOverride: true }, { attendanceSource: 'manual' }, { status: 'present', attendanceSource: 'live' }],
-    }).select('student').lean();
-    const resolved = new Set(confirmed.map(row => String(row.student)));
-    const unresolved = [...roster].filter(id => !resolved.has(id)).length;
-    await LiveClass.updateOne({ _id: liveClassId, zoomAttendanceSyncStatus: 'review' }, {
-      $set: {
-        zoomAttendanceUnresolvedCount: unresolved,
-        ...(unresolved === 0 ? { zoomAttendanceSyncStatus: 'completed' } : {}),
-      },
-      ...(unresolved === 0 ? { $unset: { zoomAttendanceFailure: 1 } } : {}),
-    });
+    await refreshAttendanceReview(liveClassId, roster, liveClass.zoomAttendancePreviouslyCompleted
+      ? (await loadAttendanceRoster(liveClass)).dated : undefined);
 
     res.status(200).json({
       success: true,

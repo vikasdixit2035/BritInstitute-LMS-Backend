@@ -69,7 +69,7 @@ let cachedToken: { token: string; expiresAt: number } | null = null;
 export class ZoomApiError extends Error {
   status: number;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, readonly retryAfterMs?: number) {
     super(message);
     this.name = 'ZoomApiError';
     this.status = status;
@@ -1163,13 +1163,32 @@ export interface ZoomPastParticipant {
   duration?: number;
 }
 
+const fetchZoomAttendancePage = async (url: string) => {
+  const request = async () => fetch(url, { headers: await getAuthorizedZoomHeaders(), signal: AbortSignal.timeout(12000) });
+  let response = await request();
+  if (response.status === 401) {
+    cachedToken = null;
+    response = await request();
+  }
+  return response;
+};
+
+const retryAfterMs = (response: Response) => {
+  const header = response.headers.get('retry-after');
+  if (!header) return undefined;
+  const seconds = Number(header);
+  const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - Date.now();
+  return Number.isFinite(delay) ? Math.max(delay, 0) : undefined;
+};
+
 interface ZoomParticipantPage {
+  total_records?: number;
   participants?: ZoomPastParticipant[];
   next_page_token?: string;
 }
 
 export const getZoomPastParticipants = async (
-  meetingUuid: string
+  meetingUuid: string, reconcileAttendance = false
 ): Promise<ZoomPastParticipant[]> => {
   if (!meetingUuid.trim()) {
     throw new ZoomApiError('Zoom meeting UUID is required', 400);
@@ -1178,6 +1197,7 @@ export const getZoomPastParticipants = async (
   const participants: ZoomPastParticipant[] = [];
   const seenTokens = new Set<string>();
   let nextPageToken = '';
+  let expectedRows: number | undefined;
 
   do {
     const params = new URLSearchParams({ page_size: '300', include_fields: 'registrant_id' });
@@ -1185,23 +1205,20 @@ export const getZoomPastParticipants = async (
       params.set('next_page_token', nextPageToken);
     }
 
-    const url =
-      `https://api.zoom.us/v2/past_meetings/` +
-      `${encodeZoomMeetingIdentifier(meetingUuid)}/participants?${params}`;
+    const uuid = reconcileAttendance && meetingUuid.includes('/')
+      ? encodeURIComponent(encodeURIComponent(meetingUuid)) : encodeZoomMeetingIdentifier(meetingUuid);
+    const url = `https://api.zoom.us/v2/past_meetings/${uuid}/participants?${params}`;
 
-    const response = await fetch(url, {
-      method: 'GET',
-      signal: AbortSignal.timeout(12000),
-      headers: await getAuthorizedZoomHeaders(),
+    const response = reconcileAttendance ? await fetchZoomAttendancePage(url) : await fetch(url, {
+      headers: await getAuthorizedZoomHeaders(), signal: AbortSignal.timeout(12000),
     });
-
     if (!response.ok) {
       throw new ZoomApiError(
         await getZoomErrorMessage(
           response,
           'Unable to fetch Zoom participants.'
         ),
-        response.status
+        response.status, retryAfterMs(response)
       );
     }
 
@@ -1209,6 +1226,9 @@ export const getZoomPastParticipants = async (
     if (!Array.isArray(page.participants) ||
         (page.next_page_token !== undefined && typeof page.next_page_token !== 'string')) {
       throw new ZoomApiError('Invalid Zoom participant page', 502);
+    }
+    if (reconcileAttendance && Number.isInteger(page.total_records) && (page.total_records ?? -1) >= 0) {
+      expectedRows = Math.max(expectedRows ?? 0, page.total_records!);
     }
     participants.push(...page.participants);
     nextPageToken = page.next_page_token ?? '';
@@ -1219,6 +1239,9 @@ export const getZoomPastParticipants = async (
     if (nextPageToken) seenTokens.add(nextPageToken);
   } while (nextPageToken);
 
+  if (expectedRows !== undefined && participants.length !== expectedRows) {
+    throw new ZoomApiError('Zoom participant report count does not match its pages', 502);
+  }
   return participants;
 };
 
@@ -1290,12 +1313,12 @@ export interface ZoomPastOccurrence {
   start_time: string;
 }
 
-export const listZoomPastOccurrences = async (meetingId: string): Promise<ZoomPastOccurrence[]> => {
-  const response = await fetch(
-    `https://api.zoom.us/v2/past_meetings/${encodeZoomMeetingIdentifier(meetingId)}/instances`,
-    { headers: await getAuthorizedZoomHeaders(), signal: AbortSignal.timeout(12000) }
-  );
-  if (!response.ok) throw new ZoomApiError('Unable to list Zoom meeting occurrences', response.status);
+export const listZoomPastOccurrences = async (meetingId: string, reconcileAttendance = false): Promise<ZoomPastOccurrence[]> => {
+  const url = `https://api.zoom.us/v2/past_meetings/${encodeZoomMeetingIdentifier(meetingId)}/instances`;
+  const response = reconcileAttendance ? await fetchZoomAttendancePage(url) : await fetch(url, {
+    headers: await getAuthorizedZoomHeaders(), signal: AbortSignal.timeout(12000),
+  });
+  if (!response.ok) throw new ZoomApiError('Unable to list Zoom meeting occurrences', response.status, retryAfterMs(response));
   const data = await response.json() as { meetings?: ZoomPastOccurrence[] };
   if (!Array.isArray(data.meetings)) throw new ZoomApiError('Invalid Zoom occurrence response', 502);
   return data.meetings;

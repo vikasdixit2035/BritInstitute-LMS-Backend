@@ -16,6 +16,7 @@ export interface IAttendance extends Document {
   status: AttendanceStatus;
   attendanceSource?: AttendanceSource;
   historicalRecordedCredit?: boolean;
+  zoomVerifiedAbsentAt?: Date;
 
   isManualOverride: boolean;
   manuallyMarkedBy?: mongoose.Types.ObjectId;
@@ -24,6 +25,7 @@ export interface IAttendance extends Document {
   manualCorrections?: Array<{
     status: AttendanceStatus;
     reason: string;
+    evidence?: string;
     markedBy: mongoose.Types.ObjectId;
     markedAt: Date;
     previous?: { status: AttendanceStatus; source?: AttendanceSource; markedAt?: Date; reason?: string; markedBy?: mongoose.Types.ObjectId };
@@ -65,6 +67,7 @@ const attendanceSchema = new Schema<IAttendance>(
       enum: ['live', 'recorded', 'legacy', 'manual'],
     },
     historicalRecordedCredit: Boolean,
+    zoomVerifiedAbsentAt: Date,
 
     isManualOverride: {
       type: Boolean,
@@ -87,7 +90,7 @@ const attendanceSchema = new Schema<IAttendance>(
 
     manualCorrections: {
       type: [{ _id: false, status: { type: String, enum: ['present', 'absent'] },
-        reason: String, markedBy: { type: Schema.Types.ObjectId, ref: 'User' }, markedAt: Date,
+        reason: String, evidence: String, markedBy: { type: Schema.Types.ObjectId, ref: 'User' }, markedAt: Date,
         previous: {
           status: String, source: String, markedAt: Date, reason: String,
           markedBy: { type: Schema.Types.ObjectId, ref: 'User' },

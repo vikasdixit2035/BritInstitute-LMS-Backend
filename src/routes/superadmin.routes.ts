@@ -1,3 +1,4 @@
+import { getAttendanceReconciliationCases, getAttendanceReconciliationQueue, reconcileAttendanceCases } from '../controllers/attendanceReconciliation.controller';
 import { getZoomAttendanceReview, retryZoomAttendance, verifyZoomIdentity } from '../controllers/zoomAttendanceReview.controller';
 import { Router } from 'express';
 import { protect } from '../middleware/auth.middleware';
@@ -19,6 +20,10 @@ import {
 const router = Router();
 
 router.use(protect, superAdminOnly);
+
+router.get('/attendance-reconciliation', getAttendanceReconciliationQueue);
+router.get('/attendance-reconciliation/:id', getAttendanceReconciliationCases);
+router.post('/attendance-reconciliation/:id', reconcileAttendanceCases);
 
 router.get('/stats', getSuperAdminStats);
 router.get('/engagement', getLearnerEngagement);

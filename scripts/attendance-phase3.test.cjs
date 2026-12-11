@@ -42,7 +42,7 @@ const res = () => ({
 
 test('live, recorded, and combined percentages use distinct documented denominators', () => {
   const classes = ['live', 'missed', 'recorded', 'both', 'short', 'pending', 'unresolved'].map(id =>
-    makeClass(id, id === 'pending' ? { zoomAttendanceSyncStatus: 'syncing' } : {}));
+    makeClass(id, id === 'pending' ? { zoomAttendanceSyncStatus: 'syncing', endedAt: new Date(now - 60_000) } : {}));
   const rows = [
     record('live', 'present', 'live'), record('missed', 'absent', 'manual'),
     record('recorded', 'absent', 'manual'), record('both', 'present', 'live'),
@@ -106,7 +106,7 @@ test('cancelled, legacy archived schedules, and upcoming classes never inflate c
 test('unknown presence stays unresolved and only a dated verified absence or manual decision counts absent', () => {
   const data = calculation.calculateAttendance(
     ['unknown', 'dated', 'recorded-legacy', 'waiting', 'legacy-present'].map(id =>
-      makeClass(id, id === 'waiting' ? { zoomAttendanceSyncStatus: 'failed' } : {})),
+      makeClass(id, id === 'waiting' ? { zoomAttendanceSyncStatus: 'failed', endedAt: new Date(now - 60_000) } : {})),
     [
       record('unknown', 'absent', 'legacy'), record('dated', 'absent', 'legacy'),
       record('recorded-legacy', 'absent', 'recorded'), record('legacy-present', 'present', 'legacy'),
@@ -124,6 +124,13 @@ test('unknown presence stays unresolved and only a dated verified absence or man
   assert.equal(data.summary.overallCoveragePercentage, 20);
   assert.equal(data.summary.certificateAttendancePercentage, 50);
   assert.equal(data.summary.unverifiedUncoveredClasses, 3);
+});
+
+test('overdue verification is routed to review while verified absence survives a failed class sync', () => {
+  const cls = makeClass('overdue', { zoomAttendanceSyncStatus: 'failed', endedAt: new Date(now - 24 * 60 * 60_000) });
+  assert.equal(calculation.calculateAttendance([cls], [], new Set(), new Set(), now).rows[0].liveStatus, 'unresolved');
+  assert.equal(calculation.calculateAttendance([cls], [record('overdue', 'absent', 'live')], new Set(), new Set(), now)
+    .rows[0].liveStatus, 'absent');
 });
 
 test('certificate uses combined attendance and blocks only unresolved classes without a credit', () => {

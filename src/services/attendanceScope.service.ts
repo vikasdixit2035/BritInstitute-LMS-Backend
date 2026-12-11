@@ -70,3 +70,9 @@ export const isCancelledClass = (cls: { status?: string; archivedAt?: Date }) =>
 
 export const finishedForAttendance = (cls: { status?: string; scheduledAt: Date; endedAt?: Date }, now = Date.now()) =>
   cls.status === 'ended' && +cls.scheduledAt <= now && (!cls.endedAt || +cls.endedAt <= now);
+
+
+export const attendanceReconciliationWindowMs = 24 * 60 * 60_000;
+
+export const attendanceCompletionTime = (cls: { endedAt?: Date; startedAt?: Date; scheduledAt: Date; duration?: number }) =>
+  cls.endedAt ? +cls.endedAt : +(cls.startedAt ?? cls.scheduledAt) + (cls.duration ?? 0) * 60_000;

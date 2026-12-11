@@ -149,15 +149,15 @@ test('Zoom report follows every page, encodes occurrence UUIDs, and rejects a fa
     }
     return Response.json({ participants: [{ name: 'first' }], next_page_token: 'another-page' });
   });
-  assert.deepEqual((await zoom.getZoomPastParticipants('/abc')).map(row => row.name), ['first', 'second']);
+  assert.deepEqual((await zoom.getZoomPastParticipants('/abc', true)).map(row => row.name), ['first', 'second']);
   assert.match(requested[0], /%252Fabc/);
   assert.match(requested[1], /next_page_token=another-page/);
   secondPageFails = true;
-  await assert.rejects(zoom.getZoomPastParticipants('/abc'), error => error.status === 429);
+  await assert.rejects(zoom.getZoomPastParticipants('/abc', true), error => error.status === 429);
 });
 
 test('worker records failed reports, does not write an absence, and protects manual presence decisions', async t => {
-  const cls = makeClass({ zoomOccurrenceVerifiedAt: date('2025-01-15T14:01:00Z'), zoomAttendanceAttempts: 1 });
+  const cls = makeClass({ zoomOccurrenceVerifiedAt: new Date(), endedAt: new Date(Date.now() - 3_600_000), zoomAttendanceAttempts: 1 });
   let leaseClaimed = false;
   t.mock.method(LiveClass, 'findOneAndUpdate', async (filter, update) => {
     assert.equal(filter.zoomAttendanceSyncStatus.$ne, 'completed');
@@ -185,7 +185,7 @@ test('worker records failed reports, does not write an absence, and protects man
   leaseClaimed = false;
   zoom.getZoomPastParticipants.mock.mockImplementation(async uuid => {
     assert.equal(uuid, cls.zoomMeetingUuid);
-    return ['Guest', 'iPhone'].map(name => ({ registrant_id: 'known', name, duration: 10 }));
+    return ['Guest', 'iPhone'].map(name => ({ registrant_id: 'known', name, duration: 1080 }));
   });
   t.mock.method(Batch, 'findById', () => select({ students: ['a', 'missing'] }));
   t.mock.method(BatchEnrollment, 'find', () => select([]));
@@ -205,9 +205,9 @@ test('worker records failed reports, does not write an absence, and protects man
   assert.equal(writes[1].update[0].$set.status, 'present');
   assert.equal(states[1].zoomAttendanceSyncStatus, 'review');
   assert.equal(states[1].zoomAttendanceUnresolvedCount, 1);
-  assert.deepEqual(states[1].zoomAttendanceLearnerReview, [{ student: 'missing', reason: 'no_verified_participant_match' }]);
+  assert.deepEqual(states[1].zoomAttendanceLearnerReview, [{ student: 'missing', possibleSeconds: 0, reason: 'class_time_enrollment_unverified' }]);
 
-  cls.zoomAttendancePolicyAttempts = 8;
+  cls.zoomAttendanceReconciliationAttempts = 8;
   leaseClaimed = false;
   zoom.getZoomPastParticipants.mock.mockImplementation(async () => { throw new zoom.ZoomApiError('fixtures', 429); });
   await syncZoomAttendanceForLiveClass(classId);
@@ -251,7 +251,7 @@ test('Super Admin can confirm a transferred student absent and the manual decisi
     return update.$set;
   });
   t.mock.method(LiveClass, 'updateOne', async (filter, update) => {
-    assert.equal(filter.zoomAttendanceSyncStatus, 'review');
+    assert.deepEqual(filter.zoomAttendanceSyncStatus, { $in: ['review', 'failed', 'pending'] });
     assert.equal(update.$set.zoomAttendanceUnresolvedCount, 0);
   });
 
@@ -412,6 +412,7 @@ test('stale live recovery uses the verified past instance, including when the UU
     ];
   });
   t.mock.method(LiveClass, 'find', async () => [cls]);
+  t.mock.method(LiveClass, 'exists', async () => null);
   t.mock.method(LiveClass, 'findOneAndUpdate', async (filter, update) => {
     assert.equal(filter.zoomMeetingUuid, null);
     assert.equal(filter.zoomAttendanceLeaseToken, 'fixture-lease');

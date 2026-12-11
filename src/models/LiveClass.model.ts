@@ -13,11 +13,15 @@ export interface ILiveClass extends Document {
   zoomMeetingUuid?: string;
   zoomAttendanceSyncStatus?: ZoomAttendanceSyncStatus;
   zoomAttendanceLastAttemptAt?: Date;
+  zoomAttendanceFinalizedAt?: Date;
+  zoomAttendancePreviouslyCompleted?: boolean;
+  zoomAttendanceManualRetryAt?: Date;
   zoomAttendanceNextAttemptAt?: Date;
   zoomAttendanceAttempts?: number;
   zoomAttendancePolicyAttempts?: number;
+  zoomAttendanceReconciliationAttempts?: number;
   attendanceThresholdPercent?: number;
-  zoomAttendanceLearnerReview?: Array<{ student: string; reason: string }>;
+  zoomAttendanceLearnerReview?: Array<{ student: string; reason: string; possibleSeconds?: number }>;
   zoomAttendanceFailure?: string;
   zoomAttendanceLeaseUntil?: Date;
   zoomAttendanceLeaseToken?: string;
@@ -76,10 +80,14 @@ const liveClassSchema = new Schema<ILiveClass>(
       type: Date,
     },
     zoomAttendanceNextAttemptAt: Date,
+    zoomAttendanceFinalizedAt: Date,
+    zoomAttendancePreviouslyCompleted: Boolean,
+    zoomAttendanceManualRetryAt: Date,
     zoomAttendanceAttempts: Number,
     zoomAttendancePolicyAttempts: Number,
+    zoomAttendanceReconciliationAttempts: Number,
     attendanceThresholdPercent: Number,
-    zoomAttendanceLearnerReview: { type: [{ _id: false, student: String, reason: String }], select: false },
+    zoomAttendanceLearnerReview: { type: [{ _id: false, student: String, reason: String, possibleSeconds: Number }], select: false },
     zoomAttendanceFailure: String,
     zoomAttendanceLeaseUntil: Date,
     zoomAttendanceLeaseToken: { type: String, select: false },
@@ -126,6 +134,7 @@ const liveClassSchema = new Schema<ILiveClass>(
 
 liveClassSchema.index({ zoomMeetingId: 1, scheduledAt: 1 });
 liveClassSchema.index({ status: 1, zoomAttendanceSyncStatus: 1, zoomAttendanceNextAttemptAt: 1 });
+liveClassSchema.index({ status: 1, zoomAttendanceFinalizedAt: 1, endedAt: 1 });
 liveClassSchema.index({ batch: 1, scheduledAt: -1 });
 liveClassSchema.index({ scheduledAt: 1, status: 1 });
 
