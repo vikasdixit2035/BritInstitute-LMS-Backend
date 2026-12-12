@@ -4,13 +4,12 @@
   "description": "Brit Institute LMS Backend API",
   "main": "dist/app.js",
   "scripts": {
-    "dev": "nodemon --exec ts-node src/app.ts",
-    "dev:inspect": "nodemon --exec \"node --inspect-brk -r ts-node/register src/app.ts\"",
+    "dev": "node scripts/dev.cjs",
+    "dev:inspect": "node scripts/dev.cjs --inspect",
     "build": "tsc",
     "test:recordings": "npm run build && node --test scripts/recording-playback.test.cjs",
     "test:resource-access": "npm run build && node --test scripts/resource-access.test.cjs",
     "test:booking-emails": "npm run build && node --test scripts/booking-email.test.cjs",
-    "test:booking-emails:live": "npm run build && node scripts/booking-email-live.cjs",
     "test:password-reset": "npm run build && node --test scripts/password-reset.test.cjs",
     "check:password-reset": "node scripts/check-password-reset.cjs",
     "start": "node dist/app.js",
@@ -19,7 +18,8 @@
     "seed:capstones": "ts-node src/scripts/seedCapstoneProjects.ts",
     "test:recorded-attendance": "npm run build && node scripts/recorded-attendance-phase2.test.cjs && node scripts/recording-duration.test.cjs",
     "test:attendance-unified": "npm run build && node scripts/attendance-phase3.test.cjs",
-    "test:attendance": "npm run build && node scripts/attendance-phase1.test.cjs"
+    "test:attendance": "npm run build && node scripts/attendance-phase1.test.cjs",
+    "test:email-safety": "npm run build && node --test scripts/email-safety.test.cjs"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

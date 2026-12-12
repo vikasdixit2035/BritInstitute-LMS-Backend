@@ -22,6 +22,8 @@ export interface BookingEmail {
   state: 'pending' | 'sent' | 'skipped' | 'failed';
 
   attempts: number;
+  initiatingUserId?: string;
+  trigger?: string;
   lockedUntil: Date;
 
   lockToken?: string;
@@ -80,6 +82,8 @@ const bookingEmailSchema = new Schema<BookingEmail>({
   },
 
   lockToken: String,
+  initiatingUserId: String,
+  trigger: String,
   payload: Schema.Types.Mixed,
   firstAttemptAt: Date,
   sentAt: Date,
@@ -89,6 +93,7 @@ const bookingEmailSchema = new Schema<BookingEmail>({
 
 // Booking interface
 export interface IBooking extends Document {
+  testMode?: boolean;
   student: mongoose.Types.ObjectId;
   mentor: mongoose.Types.ObjectId;
 
@@ -123,6 +128,7 @@ export interface IBooking extends Document {
 // Booking schema
 const bookingSchema = new Schema<IBooking>(
   {
+    testMode: Boolean,
     student: {
       type: Schema.Types.ObjectId,
       ref: 'User',

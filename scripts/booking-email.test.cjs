@@ -2,9 +2,13 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const http = require('node:http');
+process.env.NODE_ENV = 'test';
 process.env.RESEND_API_KEY = 'test-key-no-real-email';
 process.env.JWT_SECRET = 'isolated-booking-test-secret';
+process.env.BOOKING_APPROVAL_SECRET = 'a'.repeat(64);
+process.env.BOOKING_APPROVAL_URL = 'http://127.0.0.1/api/sessions/email-approval';
 const { nextBookingSlot, startHarness, waitFor, config, User, Booking, SessionEmailQuota } = require('./booking-email-harness.cjs');
+const { setEmailFixtureEndpoint } = require('../dist/services/resend.service');
 const { resetBookingReminders, processBookingEmails, processDueBookingEmails } = require('../dist/services/bookingEmail.service');
 
 test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
@@ -12,7 +16,6 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
   const delivered = new Map();
   let mode = 'ok';
   let failOfficeOnce = false;
-  const nativeFetch = global.fetch;
   // A real HTTP fixture exercises serialization, auth, error responses and retry
   // behavior. Its contract follows Resend's official /emails documentation.
   const provider = http.createServer(async (req, res) => {
@@ -37,10 +40,10 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
   });
   await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
   const endpoint = `http://127.0.0.1:${provider.address().port}/emails`;
-  global.fetch = (url, options) => nativeFetch(String(url) === 'https://api.resend.com/emails' ? endpoint : url, options);
+  setEmailFixtureEndpoint(endpoint);
   let h;
   t.after(async () => {
-    global.fetch = nativeFetch;
+    setEmailFixtureEndpoint();
     if (h) await h.close();
     await new Promise(resolve => provider.close(resolve));
   });
@@ -136,29 +139,71 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
     assert.equal(delivered.size, 1);
   });
 
-  await t.test('student and admin rescheduling replace only reminders and preserve confirmation delivery state', async () => {
+  await t.test('rescheduling preserves sent confirmations and sends a new approval request per schedule', async () => {
     await reset();
     let booking = await quietBooking();
-    await processBookingEmails(String(booking._id));
+    const id = String(booking._id);
+    await processBookingEmails(id);
     const original = booking.dateTime;
-    const confirmations = (await getBooking(booking._id)).emailNotifications.filter(e => e.kind === 'confirmation').map(e => String(e._id));
+    const originalConfirmation = (await getBooking(id)).emailNotifications.find(e => e.kind === 'confirmation');
     let next = nextBookingSlot(new Date(original.getTime() + 2 * 60 * 60_000));
-    let response = await h.request('PATCH', `/${booking._id}/reschedule`, { dateTime: next.toISOString() });
-    assert.equal(response.status, 200);
-    booking = await getBooking(booking._id);
-    assert.deepEqual(booking.emailNotifications.filter(e => e.kind === 'confirmation').map(e => String(e._id)), confirmations);
-    assert.ok(booking.emailNotifications.filter(e => e.kind === 'confirmation').every(e => e.state === 'sent'));
+    const move = async (path, user) => {
+      const key = config.resendApiKey;
+      config.resendApiKey = '';
+      const response = await h.request('PATCH', path, { dateTime: next.toISOString() }, user);
+      config.resendApiKey = key;
+      assert.equal(response.status, 200);
+      await processBookingEmails(id);
+    };
+    await move(`/${id}/reschedule`, h.learner);
     await processDueBookingEmails(new Date(original.getTime() - 2 * 60 * 60_000));
-    assert.equal(requests.length, 1);
+    assert.equal(requests.length, 2);
     next = nextBookingSlot(new Date(next.getTime() + 2 * 60 * 60_000));
-    response = await h.request('PATCH', `/admin/${booking._id}`, { dateTime: next.toISOString() }, h.mentor);
-    assert.equal(response.status, 200);
-    booking = await getBooking(booking._id);
-    assert.equal(booking.emailNotifications.length, 2);
-    assert.ok(booking.emailNotifications.filter(e => e.kind === 'confirmation').every(e => e.state === 'sent'));
+    await move(`/admin/${id}`, h.mentor);
+    booking = await getBooking(id);
+    const confirmations = booking.emailNotifications.filter(e => e.kind === 'confirmation');
+    assert.equal(confirmations.length, 3);
+    assert.ok(confirmations[0]._id.equals(originalConfirmation._id));
+    assert.equal(confirmations[0].providerId, originalConfirmation.providerId);
+    assert.ok(confirmations.every(e => e.state === 'sent'));
+    assert.equal(booking.emailNotifications.filter(e => e.kind === 'reminder').length, 1);
     await approve(booking);
     await processDueBookingEmails(new Date(next.getTime() - 2 * 60 * 60_000));
-    assert.equal(requests.length, 3);
+    assert.equal(requests.length, 5);
+    assert.equal(requests.filter(request => /Reminder/.test(request.body.subject)).length, 1);
+  });
+
+  await t.test('the latest signed office offer approves the session exactly once after rescheduling', async () => {
+    await reset();
+    const booking = await quietBooking();
+    const id = String(booking._id);
+    const token = () => new URL(requests.at(-1).body.text.match(/Accept Session: (\S+)/)[1]).searchParams.get('token');
+    await processBookingEmails(id);
+    const stale = token();
+    const newDate = nextBookingSlot(new Date(booking.dateTime.getTime() + 2 * 60 * 60_000));
+    config.resendApiKey = '';
+    const moved = await h.request('PATCH', `/${id}/reschedule`, { dateTime: newDate.toISOString() });
+    assert.equal(moved.status, 200);
+    config.resendApiKey = 'test-key-no-real-email';
+    await processBookingEmails(id);
+    const latest = token();
+    assert.notEqual(stale, latest);
+    await Booking.updateOne({ _id: id }, { meetingLink: 'https://zoom.example.invalid/fixture' });
+    const accept = code => fetch(`${h.base}/email-approval`, {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token: code }),
+    });
+    assert.equal((await accept(stale)).status, 409);
+    assert.equal((await accept(latest)).status, 200);
+    assert.equal((await accept(latest)).status, 200);
+    await waitFor(async () => {
+      const row = await getBooking(id);
+      return row.emailNotifications.some(email => email.kind === 'approval' && email.state === 'sent');
+    });
+    const row = await getBooking(id);
+    assert.equal(row.status, 'accepted');
+    assert.equal(row.emailNotifications.filter(email => email.kind === 'approval').length, 1);
+    assert.equal(requests.filter(request => /Has Been Approved/.test(request.body.subject)).length, 1);
   });
 
   await t.test('cancellation, completion and past sessions suppress reminders', async () => {
@@ -287,11 +332,11 @@ test('1:1 booking email lifecycle over HTTP with isolated MongoDB', async t => {
   await t.test('summer session emails display UK daylight saving time', async () => {
     await reset();
     const year = new Date().getUTCFullYear() + 1;
-    const slot = nextBookingSlot(new Date(`${year}-07-15T09:00:00.000Z`));
+    const slot = nextBookingSlot(new Date(`${year}-07-01T00:00:00.000Z`));
     const booking = await quietBooking(4, { dateTime: slot.toISOString() });
     await processBookingEmails(String(booking._id));
     assert.equal(requests.length, 1);
-    assert.match(requests[0].body.text, /10:00.*UK Time/);
+    assert.match(requests[0].body.text, /15:00.*UK Time/);
   });
 
   await t.test('provider quota errors defer until UTC reset', async () => {

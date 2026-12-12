@@ -17,6 +17,7 @@ import {
 
 import {
   createLifecycleEmail,
+  isTestBooking,
   dispatchBookingEmails,
 } from '../services/bookingEmail.service';
 
@@ -222,21 +223,23 @@ export const handleZoomWebhook = async (
                   status: 'completed',
                 },
 
-                $push: {
+                ...(!isTestBooking(booking) && { $push: {
                   emailNotifications: {
                     $each: [
                       createLifecycleEmail(
                         'completion',
-                        booking.dateTime
+                        booking.dateTime,
+                        { trigger: 'zoom-meeting-ended' }
                       ),
 
                       createLifecycleEmail(
                         'feedback',
-                        booking.dateTime
+                        booking.dateTime,
+                        { trigger: 'zoom-meeting-ended' }
                       ),
                     ],
                   },
-                },
+                } }),
               },
               {
                 new: true,

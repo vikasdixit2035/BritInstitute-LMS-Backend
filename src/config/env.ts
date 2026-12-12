@@ -1,6 +1,8 @@
 import dotenv from 'dotenv';
 dotenv.config();
 
+export const LMS_EMAIL_ORIGIN = 'https://lms.britinstitute.uk';
+
 const attendanceCutoff = process.env.ATTENDANCE_HISTORY_CUTOFF?.trim();
 const attendanceCutoffTime = attendanceCutoff ? Date.parse(attendanceCutoff) : NaN;
 
@@ -18,6 +20,10 @@ export const config = {
   zoomMentoringAttendanceFrom: process.env.ZOOM_MENTORING_ATTENDANCE_FROM?.trim(),
   attendanceHistoryCutoff: Number.isFinite(attendanceCutoffTime) &&
     new Date(attendanceCutoffTime).toISOString() === attendanceCutoff ? attendanceCutoffTime : undefined,
+  liveTestEmailEnabled: process.env.ENABLE_LIVE_TEST_EMAIL === 'true',
+  testEmailRecipients: (process.env.TEST_EMAIL_RECIPIENTS || '').split(',')
+    .map(email => email.trim().toLowerCase()).filter(Boolean),
+  testResendApiKey: process.env.TEST_RESEND_API_KEY?.trim() || '',
   resendApiKey: process.env.RESEND_API_KEY?.trim() || '',
   zoom: {
     accountId: process.env.ZOOM_ACCOUNT_ID?.trim() || '',

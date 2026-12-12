@@ -12,3 +12,6 @@ brit-institute-lms-backend@1.0.0
 .env
 .env.*
 !.env.example
+
+.local-mongo/
+/scripts/booking-email-verification.local.md

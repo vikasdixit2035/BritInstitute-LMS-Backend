@@ -1,3 +1,4 @@
+import { TEST_NOTIFICATION_LABEL } from '../utils/testNotificationLabel';
 import { isCancelledClass } from '../services/attendanceScope.service';
 import { NEW_ATTENDANCE_PERCENT } from '../services/attendancePolicy';
 import { loadStudentAttendance, publicAttendanceRow } from '../services/attendanceCalculation.service';
@@ -42,7 +43,11 @@ const expireScheduledClasses = async (classes: Array<{ _id: unknown; status: str
 
 export const createLiveClass = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const { batch, classNumber, topic, scheduledAt, duration } = req.body;
+    const { batch, classNumber, topic, scheduledAt, duration, testMode } = req.body;
+    if (testMode !== undefined && (typeof testMode !== 'boolean' || req.user!.role !== 'superadmin')) {
+      res.status(403).json({ success: false, message: 'Only Super Admins can set class test mode' });
+      return;
+    }
     if (!batch || !classNumber || !topic || !scheduledAt) {
       res.status(400).json({ success: false, message: 'All fields are required' });
       return;
@@ -79,6 +84,7 @@ export const createLiveClass = async (req: AuthRequest, res: Response): Promise<
       zoomStartUrl: zoomMeeting.start_url,
       scheduledAt: startTime,
       duration: meetingDuration,
+      testMode: testMode === true || TEST_NOTIFICATION_LABEL.test(classNumber) || TEST_NOTIFICATION_LABEL.test(topic),
       createdBy: req.user!.id, status: 'scheduled',
     });
     await syncRecordedLectureForLiveClass(liveClass);
@@ -193,6 +199,7 @@ export const updateLiveClass = async (req: AuthRequest, res: Response): Promise<
       meetingLink: string;
       instructor: string | null;
       status: 'scheduled' | 'live';
+      testMode: true;
     }> = {};
 
     if (req.body.batch !== undefined) {
@@ -209,6 +216,10 @@ export const updateLiveClass = async (req: AuthRequest, res: Response): Promise<
     }
     if (req.body.classNumber !== undefined) allowedUpdates.classNumber = req.body.classNumber;
     if (req.body.topic !== undefined) allowedUpdates.topic = req.body.topic;
+    if ([existing.classNumber, existing.topic, allowedUpdates.classNumber, allowedUpdates.topic]
+      .some(label => typeof label === 'string' && TEST_NOTIFICATION_LABEL.test(label))) {
+      allowedUpdates.testMode = true;
+    }
     if (req.body.scheduledAt !== undefined) {
       const startTime = parseUkDateTime(req.body.scheduledAt);
       if (!startTime) {

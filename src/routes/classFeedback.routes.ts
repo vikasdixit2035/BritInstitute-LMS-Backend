@@ -5,6 +5,7 @@ import { adminOnly } from '../middleware/admin.middleware';
 import { ClassFeedback } from '../models/ClassFeedback.model';
 import { Batch } from '../models/Batch.model';
 import { LiveClass } from '../models/LiveClass.model';
+import { feedbackClassFilter, feedbackRoster, verifyFeedbackIdentity } from '../services/classFeedback.service';
 const router = Router();
 router.use(protect);
 // Only sessions actually started and ended after feature activation are eligible.
@@ -15,8 +16,12 @@ router.get('/me', async (req: AuthRequest, res: Response) => {
     const student = req.user.id;
     if (Number.isFinite(enabledAt.getTime())) {
       const batches = await Batch.find({students:student,isActive:true}).select('_id');
-      const classes = await LiveClass.find({batch:{$in:batches.map(b=>b._id)},status:'ended',startedAt:{$exists:true,$ne:null},endedAt:{$gte:enabledAt,$lte:new Date()}}).select('batch instructor topic classNumber scheduledAt duration');
+      const classes = await LiveClass.find({
+        batch: { $in: batches.map(batch => batch._id) }, ...feedbackClassFilter(enabledAt),
+      }).select('batch instructor topic classNumber scheduledAt startedAt duration');
+      if (classes.length) await verifyFeedbackIdentity();
       for (const c of classes) {
+        if (!(await feedbackRoster(c, student)).length) continue;
         try { await ClassFeedback.updateOne({liveClass:c._id,student},{$setOnInsert:{batch:c.batch,instructor:c.instructor,topic:c.topic,classNumber:c.classNumber,classDate:c.scheduledAt,duration:c.duration}},{upsert:true,runValidators:true}); }
         catch (e) { if ((e as {code?:number}).code !== 11000) throw e; }
       }

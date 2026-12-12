@@ -11,6 +11,7 @@ import {
   resetBookingReminders,
   refreshBookingApprovalRequest,
   createLifecycleEmail,
+  isTestBooking,
 } from '../services/bookingEmail.service';
 
 
@@ -363,7 +364,11 @@ export const createBooking = async (
   res: Response
 ): Promise<void> => {
   try {
-    const { mentor, topic, dateTime } = req.body;
+    const { mentor, topic, dateTime, testMode } = req.body;
+    if (testMode !== undefined && (typeof testMode !== 'boolean' || req.user!.role !== 'superadmin')) {
+      res.status(403).json({ success: false, message: 'Only Super Admins can set booking test mode' });
+      return;
+    }
 
     const duration = DEFAULT_SLOT_MINUTES;
     const student = req.user!.id;
@@ -455,14 +460,17 @@ export const createBooking = async (
     }
 
     // Create pending booking
+    const testBooking = isTestBooking({ testMode, topic: String(topic).trim() });
     const booking = await Booking.create({
+      testMode: testBooking,
       student,
       mentor,
       topic: String(topic).trim(),
       dateTime: startTime,
       duration,
       status: 'pending',
-      emailNotifications: createBookingEmails(startTime),
+      emailNotifications: testBooking ? [] :
+        createBookingEmails(startTime, new Date(), false, { initiatingUserId: student, trigger: 'booking-created' }),
     });
 
     // Existing email notification system
@@ -620,12 +628,14 @@ if (dailyBookingCount >= MAX_DAILY_BOOKINGS) {
 
     const scheduleChanged = booking.dateTime.getTime() !== startTime.getTime();
     booking.mentor = mentorExists._id;
+    if (isTestBooking(booking) || isTestBooking({ topic })) booking.testMode = true;
     booking.topic = topic;
     booking.dateTime = startTime;
     booking.duration = duration;
     booking.status = 'pending';
-    refreshBookingApprovalRequest(booking);
-    if (scheduleChanged) resetBookingReminders(booking);
+    const emailSource = { initiatingUserId: req.user!.id, trigger: 'learner-reschedule' };
+    refreshBookingApprovalRequest(booking, emailSource);
+    if (scheduleChanged) resetBookingReminders(booking, emailSource);
     await booking.save();
 
     dispatchBookingEmails(String(booking._id));
@@ -794,6 +804,7 @@ if (BOOKING_SLOT_STATUSES.includes(nextStatus)) {
     }
 
     const scheduleChanged = booking.dateTime.getTime() !== nextStartTime.getTime();
+    if (isTestBooking(booking) || isTestBooking({ topic: nextTopic })) booking.testMode = true;
     booking.topic = nextTopic;
     booking.dateTime = nextStartTime;
     booking.duration = nextDuration;
@@ -839,11 +850,14 @@ if (BOOKING_SLOT_STATUSES.includes(nextStatus)) {
 
    
 const previousStatus = booking.status;
+const emailSource = emailApproval ? { trigger: 'signed-email-approval' } :
+  { trigger: 'staff-booking-update', initiatingUserId: (req as AuthRequest).user?.id };
 
 if (status) booking.status = status;
 
 // Queue approval email for the student.
 if (
+  !isTestBooking(booking) &&
   previousStatus !== 'accepted' &&
   booking.status === 'accepted'
 ) {
@@ -854,13 +868,15 @@ if (
   booking.emailNotifications.push(
     createLifecycleEmail(
       'approval',
-      booking.dateTime
+      booking.dateTime,
+      emailSource
     )
   );
 }
 
 // Queue completion and feedback emails.
 if (
+  !isTestBooking(booking) &&
   previousStatus !== 'completed' &&
   booking.status === 'completed'
 ) {
@@ -871,21 +887,23 @@ if (
   booking.emailNotifications.push(
     createLifecycleEmail(
       'completion',
-      booking.dateTime
+      booking.dateTime,
+      emailSource
     ),
     createLifecycleEmail(
       'feedback',
-      booking.dateTime
+      booking.dateTime,
+      emailSource
     )
   );
 }
 
 
     if (booking.status === 'pending' &&
-        (previousStatus !== 'pending' || scheduleChanged || requestDetailsChanged)) {
-      refreshBookingApprovalRequest(booking);
+      (previousStatus !== 'pending' || scheduleChanged || requestDetailsChanged)) {
+      refreshBookingApprovalRequest(booking, emailSource);
     }
-    if (scheduleChanged) resetBookingReminders(booking);
+    if (scheduleChanged) resetBookingReminders(booking, emailSource);
     await booking.save();
     createdZoomMeetingId = undefined;
     dispatchBookingEmails(String(booking._id));
@@ -1062,12 +1080,13 @@ export const submitBookingFeedback = async (
           },
         },
 
-        $push: {
-          emailNotifications: createLifecycleEmail(
-            'feedbackSubmitted',
-            booking.dateTime
-          ),
-        },
+        ...(!isTestBooking(booking) && {
+          $push: {
+            emailNotifications: createLifecycleEmail(
+              'feedbackSubmitted', booking.dateTime, { trigger: 'mentoring-feedback-submitted', initiatingUserId: student }
+            ),
+          },
+        }),
       },
       {
         new: true,

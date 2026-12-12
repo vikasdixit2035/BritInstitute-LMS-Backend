@@ -38,6 +38,7 @@ export interface ILiveClass extends Document {
   endedAt?: Date;
   status: LiveClassStatus;
   createdBy: mongoose.Types.ObjectId;
+  testMode?: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -123,6 +124,7 @@ const liveClassSchema = new Schema<ILiveClass>(
       enum: ['scheduled', 'live', 'ended', 'cancelled'],
       default: 'scheduled',
     },
+    testMode: Boolean,
     createdBy: {
       type: Schema.Types.ObjectId,
       ref: 'User',

@@ -1,7 +1,6 @@
-import { processClassFeedbackEmails } from '../services/classFeedbackEmail.service';
 import cron from 'node-cron';
 import { LiveClass } from '../models/LiveClass.model';
-import { generateClassFeedback } from '../services/classFeedback.service';
+import { feedbackClassFilter, generateClassFeedback } from '../services/classFeedback.service';
 
 let running = false;
 
@@ -18,17 +17,7 @@ export const startClassFeedbackJob = (): void => {
     running = true;
 
     try {
-      const classes = await LiveClass.find({
-        status: 'ended',
-        startedAt: {
-          $exists: true,
-          $ne: null,
-        },
-        endedAt: {
-          $gte: enabledAt,
-          $lte: new Date(),
-        },
-      }).select('_id');
+      const classes = await LiveClass.find(feedbackClassFilter(enabledAt)).select('_id');
 
       for (const cls of classes) {
         try {
@@ -43,11 +32,6 @@ export const startClassFeedbackJob = (): void => {
     } catch (error) {
       console.error('[Class Feedback] Job failed', error);
     } finally {
-      try {
-        await processClassFeedbackEmails();
-      } catch (error) {
-        console.error('[Class Feedback] Email job failed', error);
-      }
       running = false;
     }
   });

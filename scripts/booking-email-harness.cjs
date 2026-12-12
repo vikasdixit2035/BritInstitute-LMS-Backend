@@ -18,7 +18,7 @@ function nextBookingSlot(after) {
   day.setUTCHours(0, 0, 0, 0);
   for (let offset = 0; offset < 8; offset++) {
     const date = new Date(+day + offset * 86_400_000).toISOString().slice(0, 10);
-    for (const time of ['10:00', '12:00', '14:00', '16:00']) {
+    for (const time of ['15:00', '15:30', '16:00', '16:30', '17:00', '17:30', '18:00', '18:30', '19:00', '19:30', '20:00', '20:30']) {
       const slot = parseUkDateTime(`${date}T${time}`);
       if (slot >= after && ['Mon', 'Tue', 'Wed', 'Thu'].includes(londonWeekday.format(slot))) return slot;
     }
@@ -32,7 +32,7 @@ async function startHarness() {
   try {
     await mongoose.connect(mongo.getUri(), { dbName: 'lms_booking_email_test' });
     await Promise.all([User.init(), Booking.init(), SessionEmailQuota.init()]);
-    const learner = await User.create({ name: 'Email Test Learner', username: 'email-test-learner', email: 'hhimanshu030@gmail.com', password: 'test-password-only', password2: 'local-fixture-only', role: 'student' });
+    const learner = await User.create({ name: 'Email Test Learner', username: 'email-test-learner', email: 'booking-learner@example.invalid', password: 'test-password-only', password2: 'local-fixture-only', role: 'student' });
     const mentor = await User.create({ name: 'Email Test Mentor', username: 'email-test-mentor', password: 'test-password-only', password2: 'local-fixture-only', role: 'teacher' });
     const other = await User.create({ name: 'Other Learner', username: 'other-test-learner', password: 'test-password-only', password2: 'local-fixture-only', role: 'student' });
     const token = user => jwt.sign({ id: String(user._id), role: user.role, username: user.username }, config.jwtSecret);
@@ -52,7 +52,7 @@ async function startHarness() {
       const date = nextBookingSlot(new Date(Date.now() + hours * 60 * 60_000));
       return request('POST', '', { mentor: String(mentor._id), topic: 'SQL <revision> & project discussion', dateTime: date.toISOString(), duration: 30, ...extra }, user);
     };
-    return { learner, mentor, other, request, create, close: async () => {
+    return { base, learner, mentor, other, request, create, close: async () => {
       await new Promise(resolve => server.close(resolve));
       await mongoose.disconnect();
       await mongo.stop();

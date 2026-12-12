@@ -20,6 +20,8 @@ const schema = new Schema({
   suggestions: { type: String, maxlength: 2000 },
   submittedAt: Date,
   emailSentAt: Date,
+  emailAttempts: Number,
+  emailPayload: { type: Schema.Types.Mixed, select: false },
   emailProviderId: String,
   emailFirstAttemptAt: Date,
   emailNextAttemptAt: Date,

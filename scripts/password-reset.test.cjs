@@ -7,6 +7,10 @@ test('email code resets the password once and the new credentials sign in', asyn
   process.env.RESEND_API_KEY = 'local-test';
   process.env.NODE_ENV = 'test';
   const { User } = require('../dist/models/User.model');
+  const { setEmailFixtureEndpoint } = require('../dist/services/resend.service');
+  const endpoint = 'http://127.0.0.1:12345/emails';
+  setEmailFixtureEndpoint(endpoint);
+  t.after(() => setEmailFixtureEndpoint());
   const { app } = require('../dist/app');
   const mongo = await MongoMemoryServer.create({ binary: { version: '7.0.24' } });
   t.after(async () => { await mongoose.disconnect(); await mongo.stop(); });
@@ -24,7 +28,7 @@ test('email code resets the password once and the new credentials sign in', asyn
   const mail = [];
   let rejectDelivery = true;
   t.mock.method(global, 'fetch', async (url, options) => {
-    assert.equal(url, 'https://api.resend.com/emails');
+    assert.equal(url, endpoint);
     if (rejectDelivery) return Response.json({ name: 'rate_limit_exceeded' }, { status: 429 });
     mail.push(JSON.parse(options.body));
     return Response.json({ id: 'mock-email' });

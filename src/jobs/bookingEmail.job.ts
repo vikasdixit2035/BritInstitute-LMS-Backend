@@ -1,10 +1,10 @@
 import cron from 'node-cron';
-import { config } from '../config/env';
+import { canSendSessionEmail } from '../services/resend.service';
 import { processDueBookingEmails } from '../services/bookingEmail.service';
 
 export const startBookingEmailJob = (): void => {
-  if (!config.resendApiKey) {
-    console.warn('Session emails disabled: set RESEND_API_KEY and verify britinstitute.uk in Resend. Booking emails remain queued.');
+  if (!canSendSessionEmail()) {
+    console.warn('Session emails disabled: production email transport is unavailable. Booking emails remain queued.');
     return;
   }
   let running = false;

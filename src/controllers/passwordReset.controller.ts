@@ -2,8 +2,8 @@ import { createHmac, randomInt, randomUUID } from 'crypto';
 import bcrypt from 'bcryptjs';
 import { Request, Response } from 'express';
 import { User } from '../models/User.model';
-import { config } from '../config/env';
-import { ResendEmailError, sendSessionEmail, SESSION_EMAIL_ADDRESS } from '../services/resend.service';
+import { config, LMS_EMAIL_ORIGIN } from '../config/env';
+import { auditEmail, canSendSessionEmail, emailFailure, sendSessionEmail, SESSION_EMAIL_ADDRESS } from '../services/resend.service';
 import { normalizeUsername, validateEmail, validatePassword } from '../utils/validation';
 
 const minute = 60_000;
@@ -18,6 +18,7 @@ export async function requestPasswordReset(req: Request, res: Response) {
     if (!username) return res.status(400).json({ success: false, message: 'Enter your username.' });
     const user = await User.findOne({ username, isActive: true }).select('email +password');
     if (user?.email && !validateEmail(user.email)) {
+      if (!canSendSessionEmail()) return res.status(503).json({ success: false, message: 'The LMS email service could not send a code. Please try again shortly.' });
       const otp = randomInt(0, 1_000_000).toString().padStart(6, '0');
       const digest = codeDigest(user.password, user.email, otp);
       const now = Date.now();
@@ -26,14 +27,19 @@ export async function requestPasswordReset(req: Request, res: Response) {
         $or: [{ passwordReset: { $exists: false } }, { 'passwordReset.sentAt': { $lte: new Date(now - minute) } }],
       }, { $set: { passwordReset: { digest, sentAt: new Date(now), expiresAt: new Date(now + 10 * minute), attempts: 0 } } });
       if (issued.modifiedCount) {
-        const text = `Your Brit Institute LMS password reset code is ${otp}. It expires in 10 minutes. If you didn't request this code, you can ignore this email.`;
+        const text = `Your Brit Institute LMS password reset code is ${otp}. It expires in 10 minutes. If you didn't request this code, you can ignore this email. Login to your LMS: ${LMS_EMAIL_ORIGIN}`;
+        const event = {
+          notificationId: randomUUID(), type: 'password-reset', trigger: 'forgot-password',
+          recipientAccountId: user.id, recipients: [user.email], attempts: 1,
+        };
         try {
-          await sendSessionEmail({
+          const providerId = await sendSessionEmail({
             from: SESSION_EMAIL_ADDRESS, to: [user.email], reply_to: SESSION_EMAIL_ADDRESS,
             subject: 'Your LMS password reset code', text, html: `<p>${text}</p>`,
-          }, randomUUID());
+          }, event.notificationId, 'learner');
+          auditEmail({ ...event, status: 'accepted', providerId });
         } catch (err) {
-          console.error('LMS password reset email delivery failed', err instanceof ResendEmailError ? err.status : 'unavailable');
+          auditEmail({ ...event, status: 'unconfirmed', reason: emailFailure(err, 1).reason });
           await User.updateOne({ _id: user._id, 'passwordReset.digest': digest }, { $unset: { passwordReset: 1 } });
           return res.status(503).json({ success: false, message: 'The LMS email service could not send a code. Please try again shortly.' });
         }
