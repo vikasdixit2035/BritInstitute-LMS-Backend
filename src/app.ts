@@ -25,6 +25,9 @@ import { startLearnerEngagementJob } from './jobs/learnerEngagement.job';
 import { startBookingEmailJob } from './jobs/bookingEmail.job';
 import { startClassFeedbackJob } from './jobs/classFeedback.job';
 import classFeedbackRoutes from './routes/classFeedback.routes';
+import studentSuccessRoutes from './routes/studentSuccess.routes';
+import aiAssistantRoutes from './routes/aiAssistant.routes';
+import operationsRoutes from './routes/operations.routes';
 
 export const app: Application = express();
 
@@ -73,6 +76,9 @@ app.use('/api/projects', projectRoutes);
 app.use('/api/placement-drive', placementDriveRoutes);
 app.use('/api/chatbot', chatbotRoutes);
 app.use('/api/class-feedback', classFeedbackRoutes);
+app.use('/api/student-success', studentSuccessRoutes);
+app.use('/api/ai-assistant', aiAssistantRoutes);
+app.use('/api/operations', operationsRoutes);
 
 // ─── 404 ──────────────────────────────────────────────────────────────────────
 app.use((_req: Request, res: Response) => {
