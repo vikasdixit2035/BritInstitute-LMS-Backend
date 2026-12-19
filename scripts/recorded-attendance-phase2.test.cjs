@@ -232,6 +232,7 @@ test('unsupported and transferred-out players receive explicit errors without ch
   let lecture = recording({ videoUrl: 'https://youtube.com/watch?v=example' });
   let activeMembership = true;
   t.mock.method(RecordedLecture, 'findById', async () => lecture);
+  t.mock.method(require('../dist/services/learnerAccess').LearnerAccess, 'findById', () => ({lean: async () => null}));
   t.mock.method(Batch, 'exists', async () => activeMembership);
   t.mock.method(LectureProgress, 'updateOne', async () => assert.fail('Progress write refused'));
   const req = { params: { id: lectureId }, user: { id: studentId, role: 'student' }, body: { playbackPosition: 30 } };
@@ -271,6 +272,7 @@ test('two simultaneous initial session requests leave one valid token', async t 
 
 test('an older progress request can save a bookmark but cannot manufacture verified time or completion', async t => {
   t.mock.method(RecordedLecture, 'findById', async () => recording());
+  t.mock.method(require('../dist/services/learnerAccess').LearnerAccess, 'findById', () => ({lean: async () => null}));
   t.mock.method(Batch, 'exists', async () => true);
   const updates = [];
   t.mock.method(LectureProgress, 'updateOne', async (filter, update) => updates.push({ filter, update }));

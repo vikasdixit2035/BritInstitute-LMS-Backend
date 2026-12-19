@@ -205,6 +205,7 @@ test('scope retains multiple prior batches and excludes an earlier class outside
 });
 
 test('student schedule includes running classes across current batches and preserves transfer history', async t => {
+  t.mock.method(require('../dist/services/learnerAccess').LearnerAccess, 'findById', () => ({lean: async () => null}));
   const model = name => require(`../dist/models/${name}.model`)[name];
   const secondBatch = '000000000000000000000014';
   const current = [{ _id: batchId }, { _id: secondBatch }];
@@ -250,6 +251,7 @@ test('student schedule includes running classes across current batches and prese
 });
 
 test('student summary, schedule, administrator, super administrator and batch share one snapshot contract', async t => {
+  t.mock.method(require('../dist/services/learnerAccess').LearnerAccess, 'findById', () => ({lean: async () => null}));
   const models = name => require(`../dist/models/${name}.model`)[name];
   const batch = { _id: batchId, name: 'Current batch', course: { _id: 'course', title: 'Attendance lab' } };
   const student = { _id: studentId, name: 'Fixture learner', username: 'learner' };
@@ -319,6 +321,7 @@ test('student summary, schedule, administrator, super administrator and batch sh
 });
 
 test('the lightweight revision changes for Zoom, a manual correction, and a recording completion', async t => {
+  t.mock.method(require('../dist/services/learnerAccess').LearnerAccess, 'findById', () => ({lean: async () => null}));
   const model = name => require(`../dist/models/${name}.model`)[name];
   let clock = now;
   let zoomAt = past;

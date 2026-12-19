@@ -1,3 +1,4 @@
+import { calculateAttendance } from '../services/attendanceCalculation.service';
 import mongoose from 'mongoose';
 import { Response } from 'express';
 
@@ -5,19 +6,25 @@ import { AuthRequest } from '../middleware/auth.middleware';
 import { Attendance } from '../models/Attendance.model';
 import { ILiveClass, LiveClass } from '../models/LiveClass.model';
 import { finishedForAttendance } from '../services/attendanceScope.service';
-import { getAttendanceRoster, loadAttendanceRoster } from '../services/attendanceRoster.service';
+import { loadAttendanceRoster } from '../services/attendanceRoster.service';
 import { confirmedLiveAttendance } from '../services/zoomAttendanceSync.service';
 import { User } from '../models/User.model';
 
 export const saveManualAttendance = async (
   liveClass: ILiveClass, studentId: string, status: 'present' | 'absent',
   reason: string, actorId: string, evidence?: string, unresolvedOnly = false, knownLegacyEvidence = false,
+  session?: mongoose.ClientSession, expectedVersion?: string | null,
 ) => {
   const liveClassId = String(liveClass._id);
   const now = new Date();
   const key = { liveClass: liveClassId, student: studentId };
-  const existing = await Attendance.findOne(key).lean();
+  const query = Attendance.findOne(key);
+  if (session) query.session(session);
+  const existing = await query.lean();
+  if (expectedVersion !== undefined && (existing?.updatedAt?.toISOString() ?? null) !== expectedVersion) return null;
   if (unresolvedOnly && existing && confirmedLiveAttendance(existing, knownLegacyEvidence)) return null;
+  const previousLiveStatus = calculateAttendance([liveClass], existing ? [existing] : [],
+    new Set<string>(), new Set(knownLegacyEvidence ? [liveClassId] : [])).rows[0].liveStatus;
   const previous = existing ? {
     status: existing.status, source: existing.attendanceSource, markedAt: existing.markedAt,
     reason: existing.manualReason, markedBy: existing.manuallyMarkedBy,
@@ -29,7 +36,7 @@ export const saveManualAttendance = async (
       ...(existing ? { _id: existing._id, updatedAt: existing.updatedAt ?? null } : { _id: new mongoose.Types.ObjectId() }),
     },
     {
-      $push: { manualCorrections: { status, reason, evidence, markedBy: actorId, markedAt: now, previous } },
+      $push: { manualCorrections: { status, reason, evidence, markedBy: actorId, markedAt: now, previous, previousLiveStatus } },
       $set: {
         batch: liveClass.batch,
         status,
@@ -45,6 +52,7 @@ export const saveManualAttendance = async (
     {
       new: true,
       upsert: !existing,
+      session,
       runValidators: true,
     }
   );
@@ -149,7 +157,7 @@ export const updateManualAttendance = async (
       return;
     }
 
-    const roster = await getAttendanceRoster(liveClass);
+    const {eligible: roster, dated} = await loadAttendanceRoster(liveClass);
     if (!roster.has(studentId)) {
       res.status(403).json({
         success: false,
@@ -158,7 +166,7 @@ export const updateManualAttendance = async (
       return;
     }
 
-    const attendance = await saveManualAttendance(liveClass, studentId, status, reason.trim(), req.user.id);
+    const attendance = await saveManualAttendance(liveClass, studentId, status, reason.trim(), req.user.id, undefined, false, dated.has(studentId));
 
     if (!attendance) {
       res.status(409).json({ success: false, message: 'Attendance changed. Reload the report before saving.' });
@@ -166,7 +174,7 @@ export const updateManualAttendance = async (
     }
 
     await refreshAttendanceReview(liveClassId, roster, liveClass.zoomAttendancePreviouslyCompleted
-      ? (await loadAttendanceRoster(liveClass)).dated : undefined);
+      ? dated : undefined);
 
     res.status(200).json({
       success: true,

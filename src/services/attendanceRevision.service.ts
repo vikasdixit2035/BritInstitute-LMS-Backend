@@ -1,3 +1,4 @@
+import { LearnerAccess } from './learnerAccess';
 import { Attendance } from '../models/Attendance.model';
 import { config } from '../config/env';
 import { Batch } from '../models/Batch.model';
@@ -25,12 +26,13 @@ const globalRevision = () => {
 };
 
 export const getAttendanceRevision = async (student: string) => {
-  const [global, attendance, recording] = await Promise.all([
+  const [global, attendance, recording, access] = await Promise.all([
     globalRevision(),
     Attendance.findOne({ student }).sort({ updatedAt: -1 }).select('updatedAt').lean(),
     LectureProgress.findOne({ student, attendanceRevisionAt: { $exists: true } })
       .sort({ attendanceRevisionAt: -1 }).select('attendanceRevisionAt').lean(),
+    LearnerAccess.findById(student).lean(),
   ]);
   return [config.attendanceHistoryCutoff ?? 'no-cutoff', global,
-    stamp(attendance, attendance?.updatedAt), stamp(recording, recording?.attendanceRevisionAt)].join('|');
+    stamp(attendance, attendance?.updatedAt), stamp(recording, recording?.attendanceRevisionAt), access?.revision ?? 0].join('|');
 };

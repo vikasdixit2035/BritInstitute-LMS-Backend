@@ -1,3 +1,4 @@
+import { loadAccess } from '../services/learnerAccess';
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth.middleware';
 import { StudyMaterial, StudyMaterialType } from '../models/StudyMaterial.model';
@@ -20,7 +21,8 @@ export const getStudyMaterials = async (req: AuthRequest, res: Response): Promis
 
     if (req.user?.role === 'student') {
       const batches = await Batch.find({ students: req.user.id, isActive: true }).select('_id');
-      query = { batch: { $in: batches.map((item) => item._id) } };
+      const access = await loadAccess(req.user.id);
+      query = { batch: { $in: batches.map(item => item._id).filter(id => access.allows(id, 'materials')) } };
     } else if (batch) {
       query = { batch };
     }

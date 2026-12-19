@@ -21,6 +21,7 @@ const { fetchZoomRecordingFile, fetchZoomPublicRecordingFile, ZoomApiError } = r
 const { findLocalZoomRecording } = require('../dist/services/recordingPlayback.service');
 
 test('protected recording playback', async t => {
+  t.mock.method(require('../dist/services/learnerAccess').LearnerAccess, 'findById', () => ({lean: async () => null}));
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'lms-recording-playback-'));
   const originalMediaDir = process.env.RECORDING_MEDIA_DIR;
   process.env.RECORDING_MEDIA_DIR = directory;
@@ -71,6 +72,47 @@ test('protected recording playback', async t => {
     assert.equal(path.dirname(resolvedDirectory), await fs.realpath(os.tmpdir()));
     assert(path.basename(resolvedDirectory).startsWith('lms-recording-playback-'));
     await fs.rm(resolvedDirectory, { recursive: true, force: true });
+  });
+
+  await t.test('James can stream only December even with a previously issued token', async t => {
+    const james = '6afdaeddaf46f0abc9563a7a';
+    const september = '6a97f4d7bd2e6590ca0997ea';
+    const november = '6afdb06baf46f0abc9564b24';
+    const december = '6b004d85d10e8efb07733b6b';
+    const batches = [september, november, december];
+    const { LectureProgress } = require('../dist/models/LectureProgress.model');
+    const controller = require('../dist/controllers/recorded.controller');
+    // Simulate membership in all three so membership alone would grant access.
+    const findLecture = RecordedLecture.findById;
+    t.mock.method(RecordedLecture, 'findById', async id => ({ ...await findLecture(id), batch: id }));
+    t.mock.method(Batch, 'find', async () => batches.map(_id => ({ _id })));
+    t.mock.method(RecordedLecture, 'find', query => ({
+      populate: () => ({ sort: async () => query.batch.$in.map(batch =>
+        new RecordedLecture({ _id: batch, batch, recordingSource: 'manual', recordingStatus: 'available' })) }),
+    }));
+    t.mock.method(LectureProgress, 'find', () => ({ lean: async () => [] }));
+    for (const id of [james, 'another-student']) {
+      const user = { id, role: 'student' };
+      const res = {
+        set() { return this; }, status(code) { this.code = code; return this; },
+        json(body) { this.body = body; },
+      };
+      await controller.getStudentLectures({ user }, res);
+      assert.deepEqual(res.body.lectures.map(l => String(l.batch)), id === james ? [december] : batches);
+      for (const batch of batches) {
+        const denied = id === james && batch !== december;
+        const response = await fetch(streamUrl(batch, { id }));
+        assert.equal(response.status, denied ? 403 : 200);
+        if (!denied) assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
+        if (denied) {
+          for (const handler of [controller.issueStreamToken, controller.issuePlaybackSession, controller.updateProgress]) {
+            res.code = undefined;
+            await handler({ user, params: { id: batch } }, res);
+            assert.equal(res.code, 403);
+          }
+        }
+      }
+    }
   });
 
   await t.test('serves a saved Zoom recording without contacting Zoom', async () => {

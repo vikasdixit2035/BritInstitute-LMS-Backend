@@ -1,3 +1,4 @@
+import { loadAccess } from '../services/learnerAccess';
 import { Response } from 'express';
 import fs from 'fs/promises';
 import path from 'path';
@@ -40,7 +41,8 @@ export const getProjects = async (req: AuthRequest, res: Response): Promise<void
 
     if (req.user?.role === 'student') {
       const batches = await Batch.find({ students: req.user.id, isActive: true }).select('_id');
-      query = { batch: { $in: batches.map((item) => item._id) } };
+      const access = await loadAccess(req.user.id);
+      query = { batch: { $in: batches.map(item => item._id).filter(id => access.allows(id, 'resources')) } };
     } else if (batch) {
       query = { batch };
     }
@@ -186,7 +188,7 @@ export const downloadProject = async (req: AuthRequest, res: Response): Promise<
 
     const student = req.user?.role === 'student' ? req.user.id : null;
     if (student) {
-      const hasAccess = await Batch.exists({ _id: project.batch, students: student, isActive: true });
+      const hasAccess = (await loadAccess(student)).allows(project.batch, 'resources') && await Batch.exists({ _id: project.batch, students: student, isActive: true });
       if (!hasAccess) {
         res.status(403).json({ success: false, message: 'You do not have access to this project' });
         return;

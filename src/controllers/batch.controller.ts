@@ -302,7 +302,7 @@ export const addStudentToBatch = async (
         throw new Error('BATCH_NOT_FOUND');
       }
 
-      if (!batch.isActive) {
+      if (!batch.isActive || batch.archivedAt) {
         throw new Error('BATCH_INACTIVE');
       }
 

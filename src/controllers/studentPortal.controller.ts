@@ -1,3 +1,4 @@
+import { loadAccess } from '../services/learnerAccess';
 import { getAttendanceRevision } from '../services/attendanceRevision.service';
 import { attendanceMeetsCertificateRequirement, loadStudentAttendance, publicAttendanceRow } from '../services/attendanceCalculation.service';
 import { isCancelledClass } from '../services/attendanceScope.service';
@@ -39,16 +40,22 @@ const getStudentPortalSnapshot = async (
     .populate('course', 'title description')
     .sort({ startDate: -1, _id: 1 });
 
+  const access = await loadAccess(studentId);
   const batchIds = batches.map(batch => batch._id);
   const scope = await loadStudentAttendance(studentId);
   const attendance = scope.summary;
   const lectureProgress = scope.progressRecords;
-  const liveClasses = scope.classes;
+  const liveClasses = scope.classes.filter(cls => access.allows(cls.batch, 'live'));
+
+  // Keep certificate requirements independent of visibility overrides.
+  const recordingFilter = { $or: [
+    { batch: { $in: batchIds } }, { _id: { $in: scope.historicalLectureIds } },
+  ] };
 
   // Load student data
   const [
-    assignments,
-    lectures,
+    enrolledAssignments,
+    enrolledLectures,
     submissions,
     bookings,
     curriculums,
@@ -58,7 +65,7 @@ const getStudentPortalSnapshot = async (
       batch: { $in: batchIds },
     }).sort({ dueDate: 1 }),
 
-    RecordedLecture.find({ $or: [{ batch: { $in: batchIds } }, { _id: { $in: scope.historicalLectureIds } }] }).sort({ order: 1, createdAt: -1 }),
+    RecordedLecture.find(recordingFilter).sort({ order: 1, createdAt: -1 }),
 
     AssignmentSubmission.find({
       student: studentId,
@@ -69,9 +76,17 @@ const getStudentPortalSnapshot = async (
     }).sort({ dateTime: 1 }),
 
     Curriculum.find({
-      batch: { $in: batchIds },
+      batch: { $in: batchIds.filter(id => access.allows(id, 'resources')) },
     }),
   ]);
+
+  const assignments = enrolledAssignments.filter(item => access.allows(item.batch, 'assignments'));
+  const lectures = enrolledLectures.filter(item => access.allows(item.batch, 'recordings') &&
+    (!access.baselineRecordings || (!item.archivedAt && scope.currentIds.has(String(item.batch)))));
+  const requiredLectures = access.baselineRecordings
+    ? enrolledLectures.filter(item => !item.archivedAt && scope.currentIds.has(String(item.batch)) &&
+        access.baselineRecordings!.includes(String(item.batch)))
+    : enrolledLectures;
 
   // Assignment progress
   const submissionAssignmentIds = new Set(
@@ -189,7 +204,7 @@ const getStudentPortalSnapshot = async (
     }
   );
 
-  const upcomingClasses = scope.rows.filter(row => row.upcoming).map(row => row.cls);
+  const upcomingClasses = scope.rows.filter(row => row.upcoming && access.allows(row.cls.batch, 'live')).map(row => row.cls);
 
   // Curriculum topics
   const curriculumTopics = curriculums.reduce(
@@ -218,25 +233,21 @@ const getStudentPortalSnapshot = async (
   );
 
   // Learning progress
-  const totalTrackedItems = Math.max(
-    1,
-    scope.rows.filter(row => !row.cancelled).length +
-      lectures.length +
-      assignments.length
-  );
-
-  const learningProgress = clampPercent(
-    Math.round(
-      (
-        (
-          attendance.liveAttended +
-          completedLectures.length +
-          submittedAssignments.length
-        ) /
-        totalTrackedItems
-      ) * 100
-    )
-  );
+  const classCount = scope.rows.filter(row => !row.cancelled).length;
+  const progressPercent = (lectureCount: number, assignmentCount: number, completed: number, submitted: number) =>
+    clampPercent(Math.round(100 * ((attendance.liveAttended + completed + submitted) /
+      Math.max(1, classCount + lectureCount + assignmentCount))));
+  const learningProgress = progressPercent(lectures.length, assignments.length,
+    completedLectures.length, submittedAssignments.length);
+  const requiredSubmitted = enrolledAssignments.filter(item => submissionAssignmentIds.has(String(item._id))).length;
+  const requiredCompleted = requiredLectures.filter(item => item.recordingStatus === 'available' &&
+    completedLectureIds.has(String(item._id))).length;
+  const certificateMetrics = {
+    totalAssignments: enrolledAssignments.length,
+    submittedAssignments: requiredSubmitted,
+    learningProgress: progressPercent(requiredLectures.length, enrolledAssignments.length,
+      requiredCompleted, requiredSubmitted),
+  };
 
   // Recorded lecture completion percentage
   const recordingCompletion = availableLectures.length
@@ -291,6 +302,8 @@ const getStudentPortalSnapshot = async (
 
   return {
 
+    certificateMetrics,
+    accessRevision: access.revision,
     currentBatches: batches.map(batch => ({ id: String(batch._id), name: batch.name })),
     activeBatch: activeBatch
       ? {
@@ -484,10 +497,10 @@ const buildCertificate = (
   const requirements = [
     {
       label: 'Progress above 80%',
-      value: snapshot.metrics.learningProgress,
+      value: snapshot.certificateMetrics.learningProgress,
       target: 80,
       passed:
-        snapshot.metrics.learningProgress >= 80,
+        snapshot.certificateMetrics.learningProgress >= 80,
     },
     {
       label: 'Overall attendance at least 70%',
@@ -498,13 +511,13 @@ const buildCertificate = (
     {
       label: 'Assignments submitted',
       value:
-        snapshot.metrics.submittedAssignments,
+        snapshot.certificateMetrics.submittedAssignments,
       target:
-        snapshot.metrics.totalAssignments,
+        snapshot.certificateMetrics.totalAssignments,
       passed:
-        snapshot.metrics.totalAssignments === 0 ||
-        snapshot.metrics.submittedAssignments >=
-          snapshot.metrics.totalAssignments,
+        snapshot.certificateMetrics.totalAssignments === 0 ||
+        snapshot.certificateMetrics.submittedAssignments >=
+          snapshot.certificateMetrics.totalAssignments,
     },
   ];
 
@@ -532,11 +545,12 @@ export const getStudentPortalSummary = async (
     const snapshot =
       await getStudentPortalSnapshot(req.user!.id);
 
+    const { certificateMetrics, ...visible } = snapshot;
     res.set('Cache-Control', 'private, no-store').json({
       success: true,
 
       summary: {
-        ...snapshot,
+        ...visible,
         attendanceRevision,
 
         announcements:

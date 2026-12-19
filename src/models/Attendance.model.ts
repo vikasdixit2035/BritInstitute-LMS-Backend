@@ -28,6 +28,7 @@ export interface IAttendance extends Document {
     evidence?: string;
     markedBy: mongoose.Types.ObjectId;
     markedAt: Date;
+    previousLiveStatus?: string;
     previous?: { status: AttendanceStatus; source?: AttendanceSource; markedAt?: Date; reason?: string; markedBy?: mongoose.Types.ObjectId };
   }>;
 
@@ -91,6 +92,7 @@ const attendanceSchema = new Schema<IAttendance>(
     manualCorrections: {
       type: [{ _id: false, status: { type: String, enum: ['present', 'absent'] },
         reason: String, evidence: String, markedBy: { type: Schema.Types.ObjectId, ref: 'User' }, markedAt: Date,
+        previousLiveStatus: String,
         previous: {
           status: String, source: String, markedAt: Date, reason: String,
           markedBy: { type: Schema.Types.ObjectId, ref: 'User' },

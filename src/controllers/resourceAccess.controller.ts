@@ -1,3 +1,4 @@
+import { loadAccess } from '../services/learnerAccess';
 import { Response } from 'express';
 import { isObjectIdOrHexString } from 'mongoose';
 import { AuthRequest } from '../middleware/auth.middleware';
@@ -26,7 +27,7 @@ export const recordLinkOpen = (kind: ResourceKind) => async (req: AuthRequest, r
     }
 
     const student = req.user!.id;
-    if (!(await Batch.exists({ _id: resource.batch, students: student, isActive: true }))) {
+    if (!(await loadAccess(student)).allows(resource.batch, kind === 'project' ? 'resources' : 'materials') || !(await Batch.exists({ _id: resource.batch, students: student, isActive: true }))) {
       res.status(403).json({ success: false, message: 'You do not have access to this resource' });
       return;
     }

@@ -1,3 +1,4 @@
+import { loadAccess } from '../services/learnerAccess';
 import { TEST_NOTIFICATION_LABEL } from '../utils/testNotificationLabel';
 import { isCancelledClass } from '../services/attendanceScope.service';
 import { NEW_ATTENDANCE_PERCENT } from '../services/attendancePolicy';
@@ -115,8 +116,9 @@ export const getLiveClassesByBatch = async (req: AuthRequest, res: Response): Pr
 export const getOngoingStudentClasses = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const batches = await Batch.find({ students: req.user!.id, isActive: true }).select('_id').lean();
+    const access = await loadAccess(req.user!.id);
     const liveClasses = await LiveClass.find({
-      batch: { $in: batches.map(batch => batch._id) }, status: 'live', archivedAt: { $exists: false },
+      batch: { $in: batches.map(batch => batch._id).filter(id => access.allows(id, 'live')) }, status: 'live', archivedAt: { $exists: false },
     }).select('classNumber topic scheduledAt duration status').sort({ startedAt: -1 }).lean();
     res.set('Cache-Control', 'private, no-store').json({ success: true, liveClasses });
   } catch (error) {
@@ -132,11 +134,12 @@ export const getStudentLiveClasses = async (
     const scope = await loadStudentAttendance(req.user!.id);
     const batches = await Batch.find({ _id: { $in: scope.batchIds } }).select('name').lean();
     const batchNames = new Map(batches.map(batch => [String(batch._id), batch.name]));
+    const access = await loadAccess(req.user!.id);
     const visible = scope.rows.filter(row => row.completed || row.cancelled ||
-      scope.currentIds.has(String(row.cls.batch)));
+      (scope.currentIds.has(String(row.cls.batch)) && access.allows(row.cls.batch, 'live')));
     const liveClasses = visible.map(row => {
       const { zoomStartUrl, ...cls } = row.cls.toObject();
-      const canJoin = scope.currentIds.has(String(row.cls.batch)) && !cls.archivedAt && !row.cancelled &&
+      const canJoin = access.allows(cls.batch, 'live') && scope.currentIds.has(String(row.cls.batch)) && !cls.archivedAt && !row.cancelled &&
         (cls.status === 'live' || (cls.status === 'scheduled' && !isExpiredScheduledClass(row.cls)));
       return {
         ...cls,
@@ -420,7 +423,7 @@ export const markAttend = async (
       isActive: true,
     });
 
-    if (!enrolled) {
+    if (!enrolled || !(await loadAccess(studentId)).allows(cls.batch, 'live')) {
       res.status(403).json({
         success: false,
         message: 'You are not enrolled in this class',

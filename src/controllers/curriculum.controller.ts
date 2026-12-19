@@ -1,3 +1,4 @@
+import { loadAccess } from '../services/learnerAccess';
 import { archiveLiveClass } from '../services/attendanceArchive.service';
 import { NEW_ATTENDANCE_PERCENT } from '../services/attendancePolicy';
 import { ZoomRegistration } from '../models/ZoomRegistration.model';
@@ -472,12 +473,20 @@ export const deleteDefaultCurriculum = async (req: AuthRequest, res: Response): 
 
 export const getBatchCurriculum = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    const access = req.user?.role === 'student' ? await loadAccess(req.user.id) : null;
+    if (access && (!access.allows(req.params.batchId.toLowerCase(), 'resources') ||
+        !await Batch.exists({_id:req.params.batchId, students:req.user!.id, isActive:true}))) {
+      res.status(403).json({message:'Batch unavailable'});
+      return;
+    }
     const curriculum = await getOrCreateBatchCurriculum(req.params.batchId);
     if (!curriculum) {
       res.status(404).json({ success: false, message: 'No curriculum found for this batch' });
       return;
     }
 
+    if (access && !access.allows(req.params.batchId.toLowerCase(), 'live'))
+      curriculum.modules.forEach(m => m.topics.forEach(t => { t.meetingLink = ''; }));
     res.json({ success: true, curriculum });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Unable to load curriculum. Please try again.' });
@@ -584,7 +593,9 @@ export const updateBatchCurriculum = async (req: AuthRequest, res: Response): Pr
 
 export const getMyCurriculum = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const activeBatch = await Batch.findOne({ students: req.user!.id, isActive: true }).sort({ startDate: -1 });
+    const access = await loadAccess(req.user!.id);
+    const activeBatch = (await Batch.find({ students: req.user!.id, isActive: true }).select('-students').sort({ startDate: -1 }))
+      .find(b => access.allows(b._id, 'resources'));
     if (!activeBatch) {
       res.status(404).json({ success: false, message: 'No active batch found for student' });
       return;
@@ -596,6 +607,8 @@ export const getMyCurriculum = async (req: AuthRequest, res: Response): Promise<
       return;
     }
 
+    if (!access.allows(activeBatch._id, 'live'))
+      curriculum.modules.forEach(m => m.topics.forEach(t => { t.meetingLink = ''; }));
     res.json({ success: true, curriculum, batch: activeBatch });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Unable to load your curriculum. Please try again.' });

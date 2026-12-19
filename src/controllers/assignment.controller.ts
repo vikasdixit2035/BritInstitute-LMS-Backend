@@ -1,3 +1,4 @@
+import { loadAccess } from '../services/learnerAccess';
 import { Response } from 'express';
 import { AuthRequest } from '../middleware/auth.middleware';
 import { Assignment } from '../models/Assignment.model';
@@ -41,7 +42,8 @@ export const getAssignmentsByBatch = async (req: AuthRequest, res: Response): Pr
 export const getStudentAssignments = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const batches = await Batch.find({ students: req.user!.id, isActive: true });
-    const batchIds = batches.map(b => b._id);
+    const access = await loadAccess(req.user!.id);
+    const batchIds = batches.map(b => b._id).filter(id => access.allows(id, 'assignments'));
     const assignments = await Assignment.find({ batch: { $in: batchIds } }).sort({ dueDate: 1 });
     const submissions = await AssignmentSubmission.find({
       assignment: { $in: assignments.map((assignment) => assignment._id) },
@@ -139,7 +141,7 @@ export const submitAssignment = async (req: AuthRequest, res: Response): Promise
     }
 
     const batch = await Batch.findOne({ _id: assignment.batch, students: req.user!.id, isActive: true });
-    if (!batch) {
+    if (!batch || !(await loadAccess(req.user!.id)).allows(assignment.batch, 'assignments')) {
       res.status(403).json({ success: false, message: 'You are not enrolled in this assignment batch' });
       return;
     }

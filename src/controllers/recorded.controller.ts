@@ -1,3 +1,4 @@
+import { loadAccess } from '../services/learnerAccess';
 import { randomUUID } from 'node:crypto';
 import { NEW_ATTENDANCE_PERCENT } from '../services/attendancePolicy';
 import mongoose from 'mongoose';
@@ -92,6 +93,8 @@ const canAccessLecture = async (lecture: { batch: unknown; archivedAt?: Date }, 
   if (lecture.archivedAt) return false;
   if (staffRoles.includes(user.role)) return true;
 
+  if (!(await loadAccess(user.id)).allows(lecture.batch, 'recordings')) return false;
+
   const batch = await Batch.exists({
     _id: lecture.batch,
     students: user.id,
@@ -174,7 +177,8 @@ export const getLecturesByBatch = async (req: AuthRequest, res: Response): Promi
 export const getStudentLectures = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const batches = await Batch.find({ students: req.user!.id, isActive: true });
-    const batchIds = batches.map(b => b._id);
+    const access = await loadAccess(req.user!.id);
+    const batchIds = batches.map(b => b._id).filter(id => access.allows(id, 'recordings'));
     const lectures = await RecordedLecture.find({
       batch: { $in: batchIds },
       archivedAt: { $exists: false },

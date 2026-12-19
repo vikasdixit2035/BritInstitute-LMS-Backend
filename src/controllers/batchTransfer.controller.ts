@@ -22,7 +22,7 @@ export async function transferStudent(req: AuthRequest, res: Response): Promise<
   try {
     const transferred = await session.withTransaction(async () => {
       const source = await Batch.findOne({ _id: sourceId, students: studentId }).session(session);
-      const target = await Batch.findOne({ _id: targetBatchId, isActive: true, students: { $ne: studentId } }).session(session);
+      const target = await Batch.findOne({ _id: targetBatchId, isActive: true, archivedAt: null, students: { $ne: studentId } }).session(session);
       if (!source || !target) return false;
       const student = await User.findOneAndUpdate({ _id: studentId, role: 'student', isActive: true },
         { $set: { enrolledCourse: target.course } }, { session });

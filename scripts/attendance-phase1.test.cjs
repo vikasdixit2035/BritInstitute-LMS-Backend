@@ -292,6 +292,7 @@ test('student-specific registration returns the stored personal link', async t =
 });
 
 test('authenticated student join returns the personal Zoom URL without writing attendance', async t => {
+  t.mock.method(require('../dist/services/learnerAccess').LearnerAccess, 'findById', () => ({lean: async () => null}));
   const cls = makeClass({ status: 'live', zoomRegistrationEnabled: true, meetingLink: 'https://example.test/shared' });
   const student = { _id: studentId, name: 'Ada Example' };
   const personalUrl = 'https://example.test/personal?tk=fixture';
