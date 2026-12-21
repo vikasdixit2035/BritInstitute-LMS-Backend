@@ -7,29 +7,25 @@ import { ZoomIdentity } from '../models/ZoomIdentity.model';
 import { ZoomRegistration } from '../models/ZoomRegistration.model';
 import { loadAttendanceRoster } from './attendanceRoster.service';
 import { occurrenceMatchesClass, recoverZoomOccurrence } from './zoomOccurrence.service';
-import { attendanceCompletionTime, attendanceReconciliationWindowMs } from './attendanceScope.service';
-import { getZoomPastParticipants, ZoomApiError, ZoomPastParticipant } from './zoom.service';
+import { attendanceCompletionTime } from './attendanceScope.service';
+import { getZoomPastDetails, getZoomPastParticipants, ZoomApiError, ZoomPastParticipant } from './zoom.service';
 import { meetsAttendanceThreshold, NEW_ATTENDANCE_PERCENT } from './attendancePolicy';
 
 const maxAttendanceAttempts = 8;
 const reportSettlementMs = 15 * 60_000;
 const retryTime = (cls: ILiveClass, now: number, delayMs: number) => {
-  const deadline = attendanceCompletionTime(cls) + attendanceReconciliationWindowMs;
-  const next = Math.min(now + delayMs, deadline);
-  return next > now && (cls.zoomAttendanceReconciliationAttempts ?? 1) < maxAttendanceAttempts ? new Date(next) : undefined;
+  return (cls.zoomAttendanceReportAttempts ?? 1) < maxAttendanceAttempts ? new Date(now + delayMs) : undefined;
 };
 const availableLease = (now: Date) => ({ $or: [
   { zoomAttendanceLeaseUntil: null }, { zoomAttendanceLeaseUntil: { $lte: now } },
 ] });
-const dueForReconciliation = (now: Date) => ({
+const dueForAttendance = (now: Date) => ({
   $or: [
     { zoomAttendanceManualRetryAt: { $lte: now } },
+    // Revisit pre-duration reviews once, including those finalized by the old worker.
+    { zoomAttendanceReportAttempts: null },
     { zoomAttendanceFinalizedAt: null, $or: [
       { zoomAttendanceNextAttemptAt: null }, { zoomAttendanceNextAttemptAt: { $lte: now } },
-      { $expr: { $lte: [
-        { $ifNull: ['$endedAt', { $add: [{ $ifNull: ['$startedAt', '$scheduledAt'] }, { $multiply: ['$duration', 60_000] }] }] },
-        new Date(+now - attendanceReconciliationWindowMs),
-      ] } },
     ] },
   ],
 });
@@ -79,7 +75,7 @@ export const matchZoomParticipants = (
   registrations: Registration[],
   identities: VerifiedIdentity[],
   uniqueEmails: Set<string>,
-  policy?: { durationSeconds: number; percent?: number; signedInEmailOwners?: ReadonlyMap<string, string> }
+  policy?: { durationSeconds: number; percent?: number; hostId?: string; signedInEmailOwners?: ReadonlyMap<string, string> }
 ) => {
   const registrationsById = new Map<string, Set<string>>();
   const names = new Map<string, Set<string>>();
@@ -122,11 +118,12 @@ export const matchZoomParticipants = (
   let missingDurations = false;
   for (const row of participants) {
     if (row?.status === 'in_waiting_room') continue;
+    // Zoom user_id is session-local. Only the authenticated account ID identifies the host.
+    if (policy?.hostId && row?.id === policy.hostId) continue;
     if (!row || !Number.isFinite(Number(row.duration)) || Number(row.duration) <= 0) {
       missingDurations = true;
       continue;
     }
-    activeSamples++;
     const name = normalizeZoomName(row.name);
     const email = normalizeZoomEmail(row.user_email);
     const registrantIds = registrationsById.get(row.registrant_id ?? '') ?? [];
@@ -136,6 +133,7 @@ export const matchZoomParticipants = (
     const trusted = new Set([...emailIds, ...registrantIds, ...(signedInOwner ? [signedInOwner] : [])]);
     const student = trusted.size === 1 ? trusted.values().next().value : undefined;
     if (student && !roster.has(student)) continue;
+    activeSamples++;
     if (student) {
       const matches = matchedRows.get(student) ?? [];
       matches.push(row);
@@ -173,19 +171,25 @@ export const matchZoomParticipants = (
   return { present, review: [...review.values()], learnerReasons, possibleSeconds, unmatchedSeconds, incompleteDurations };
 };
 
+const automaticOnly = {
+  isManualOverride: { $ne: true }, manuallyMarkedBy: null, manualMarkedAt: null,
+  'manualCorrections.0': { $exists: false },
+};
+
 const creditPresence = async (cls: ILiveClass, student: string): Promise<void> => {
   const key = { liveClass: cls._id, student };
+  const now = new Date();
   try {
     await Attendance.updateOne(key, {
-      $setOnInsert: { batch: cls.batch, status: 'present', attendanceSource: 'live', markedAt: new Date() },
-    }, { upsert: true });
+      $setOnInsert: { batch: cls.batch, status: 'present', attendanceSource: 'live', markedAt: now, createdAt: now, updatedAt: now },
+    }, { upsert: true, timestamps: false });
   } catch (error) {
     if ((error as { code?: number }).code !== 11000) throw error;
   }
 
   await Attendance.updateOne({
     ...key,
-    isManualOverride: { $ne: true },
+    ...automaticOnly,
     attendanceSource: { $ne: 'manual' },
     $nor: [{ attendanceSource: 'live' }, { zoomVerifiedAbsentAt: { $exists: true } }],
   }, [{ $set: {
@@ -201,13 +205,13 @@ const creditAbsence = async (cls: ILiveClass, student: string, now: Date): Promi
   const key = { liveClass: cls._id, student };
   try {
     await Attendance.updateOne(key, {
-      $setOnInsert: { batch: cls.batch, status: 'absent', attendanceSource: 'live', markedAt: now },
-    }, { upsert: true });
+      $setOnInsert: { batch: cls.batch, status: 'absent', attendanceSource: 'live', markedAt: now, createdAt: now, updatedAt: now },
+    }, { upsert: true, timestamps: false });
   } catch (error) {
     if ((error as { code?: number }).code !== 11000) throw error;
   }
   // A legacy recording may already be stored as Present on the same unique row.
-  await Attendance.updateOne({ ...key, isManualOverride: { $ne: true },
+  await Attendance.updateOne({ ...key, ...automaticOnly,
     attendanceSource: { $nin: ['manual', 'live'] }, zoomVerifiedAbsentAt: null,
     $or: [{ status: 'absent' }, { status: 'present', attendanceSource: 'recorded' }],
   }, { $set: { zoomVerifiedAbsentAt: now } });
@@ -267,9 +271,9 @@ export const syncZoomAttendanceForLiveClass = async (id: string, onVerified?: (s
   const leaseToken = randomUUID();
   const claimed = await LiveClass.findOneAndUpdate({
     _id: id,
-    status: { $in: ['live', 'ended'] },
+    status: { $in: ['scheduled', 'live', 'ended'] }, scheduledAt: { $lte: now },
     zoomAttendanceSyncStatus: { $ne: 'completed' },
-    $and: [availableLease(now), dueForReconciliation(now)],
+    $and: [availableLease(now), dueForAttendance(now)],
   }, {
     $set: {
       zoomAttendanceSyncStatus: 'syncing',
@@ -277,25 +281,28 @@ export const syncZoomAttendanceForLiveClass = async (id: string, onVerified?: (s
       zoomAttendanceLeaseToken: leaseToken,
       zoomAttendanceLeaseUntil: new Date(+now + 5 * 60_000),
     },
-    $inc: { zoomAttendanceAttempts: 1, zoomAttendancePolicyAttempts: 1, zoomAttendanceReconciliationAttempts: 1 },
+    // A crash during a historical recheck must remain recoverable after the lease expires.
+    $unset: { zoomAttendanceFinalizedAt: 1 },
+    $inc: { zoomAttendanceAttempts: 1, zoomAttendancePolicyAttempts: 1, zoomAttendanceReportAttempts: 1 },
   }, { new: true });
   if (!claimed) return false;
 
-  let classForDeadline = claimed;
+  let currentClass = claimed;
   const ownsLease = { _id: id, zoomAttendanceLeaseToken: leaseToken, zoomAttendanceLeaseUntil: { $gt: new Date() } };
   const finish = (status: 'completed' | 'failed' | 'review', reason?: string,
     review?: ReturnType<typeof matchZoomParticipants>['review'], unresolved?: number, delayMs = 0,
     learnerReview?: { student: string; reason: string; possibleSeconds?: number }[]) => {
     const finishedAt = new Date();
     ownsLease.zoomAttendanceLeaseUntil.$gt = finishedAt;
-    const retryAt = status !== 'completed' && delayMs && !claimed.zoomAttendanceManualRetryAt
-      ? retryTime(classForDeadline, +finishedAt, delayMs) : undefined;
-    const staleLive = classForDeadline.status === 'live' &&
-      +finishedAt >= attendanceCompletionTime(classForDeadline) + attendanceReconciliationWindowMs;
+    const historical = +finishedAt - attendanceCompletionTime(currentClass) >= 24 * 3600_000;
+    const permanent = reason === 'missing_meeting_id' ||
+      (historical && ['empty_participant_report', 'occurrence_unavailable_or_ambiguous', 'zoom_http_404'].includes(reason ?? ''));
+    const retryAt = !permanent && status !== 'completed' && delayMs
+      ? retryTime(currentClass, +finishedAt, delayMs) : undefined;
     return LiveClass.updateOne(ownsLease, {
       $set: {
         zoomAttendanceSyncStatus: status === 'completed' ? status : retryAt ? status : 'review',
-        ...(staleLive ? { status: 'ended', endedAt: new Date(attendanceCompletionTime(classForDeadline)) } : {}),
+        ...(currentClass.zoomActualDurationSeconds ? { zoomActualDurationSeconds: currentClass.zoomActualDurationSeconds } : {}),
         ...(reason ? { zoomAttendanceFailure: reason } : {}),
         ...(retryAt ? { zoomAttendanceNextAttemptAt: retryAt } : { zoomAttendanceFinalizedAt: finishedAt }),
         ...(review ? { zoomAttendanceReview: review } : {}),
@@ -307,25 +314,21 @@ export const syncZoomAttendanceForLiveClass = async (id: string, onVerified?: (s
         zoomAttendanceLeaseUntil: 1,
         zoomAttendanceManualRetryAt: 1,
         ...(!reason ? { zoomAttendanceFailure: 1 } : {}),
+        ...(retryAt ? { zoomAttendanceFinalizedAt: 1 } : {}),
         ...(!retryAt ? { zoomAttendanceNextAttemptAt: 1 } : {}),
       },
     });
   };
 
   try {
-    if ((claimed.zoomAttendanceReconciliationAttempts ?? 1) > 1 && !claimed.zoomAttendanceManualRetryAt &&
-        +now >= attendanceCompletionTime(claimed) + attendanceReconciliationWindowMs) {
-      await finish('review', claimed.zoomAttendanceFailure ?? 'reconciliation_window_elapsed');
-      return false;
-    }
     let cls = claimed.zoomOccurrenceVerifiedAt && claimed.zoomMeetingUuid && claimed.status === 'ended'
       ? claimed : await recoverZoomOccurrence(claimed, leaseToken);
     if (!cls?.zoomMeetingUuid) {
       await finish('review', claimed.zoomMeetingId ? 'occurrence_unavailable_or_ambiguous' : 'missing_meeting_id',
-        undefined, undefined, claimed.zoomMeetingId || claimed.status === 'live' ? reportSettlementMs : 0);
+        undefined, undefined, claimed.zoomMeetingId || claimed.status !== 'ended' ? reportSettlementMs : 0);
       return false;
     }
-    classForDeadline = cls;
+    currentClass = cls;
     const sharedOccurrence = (uuid: string) => LiveClass.exists({ _id: { $ne: id }, zoomMeetingUuid: uuid,
       zoomOccurrenceVerifiedAt: { $exists: true } });
     if (await sharedOccurrence(cls.zoomMeetingUuid)) {
@@ -348,7 +351,7 @@ export const syncZoomAttendanceForLiveClass = async (id: string, onVerified?: (s
       const recovered = await recoverZoomOccurrence(cls, leaseToken, cls.zoomMeetingUuid);
       if (!recovered?.zoomMeetingUuid) throw error;
       cls = recovered;
-      classForDeadline = recovered;
+      currentClass = recovered;
       if (await sharedOccurrence(recovered.zoomMeetingUuid)) {
         await finish('review', 'occurrence_shared_by_multiple_classes');
         return false;
@@ -368,15 +371,24 @@ export const syncZoomAttendanceForLiveClass = async (id: string, onVerified?: (s
     const students = await User.find({ _id: { $in: [...roster.eligible] }, role: 'student' }).select('_id').lean();
     const eligible = new Set(students.map(row => String(row._id)));
     const { evidence, uniqueEmails, signedInEmailOwners } = await getEmailEvidence(identities, participants);
-    const percent = cls.attendanceThresholdPercent ?? NEW_ATTENDANCE_PERCENT;
-    const durationSeconds = cls.duration * 60;
+    const percent = NEW_ATTENDANCE_PERCENT;
+    if (!cls.zoomMeetingId || !cls.zoomMeetingUuid) throw new ZoomApiError('Missing Zoom identifiers', 409);
+    const { seconds: durationSeconds, hostId, startTime, endTime } =
+      await getZoomPastDetails(cls.zoomMeetingId, cls.zoomMeetingUuid);
+    if (!occurrenceMatchesClass(cls, startTime)) {
+      await finish('review', 'occurrence_time_mismatch');
+      return false;
+    }
+    cls.zoomActualDurationSeconds = durationSeconds;
     const matched = matchZoomParticipants(participants, eligible, registrations, evidence, uniqueEmails,
-      { durationSeconds, percent, signedInEmailOwners });
+      { durationSeconds, percent, hostId, signedInEmailOwners });
     const priorLegacyAbsences = cls.zoomAttendancePreviouslyCompleted ? new Set(
       (await Attendance.find({ liveClass: cls._id, status: 'absent', attendanceSource: { $ne: 'recorded' } })
         .select('student').lean()).map(row => String(row.student)).filter(student => roster.dated.has(student))
     ) : new Set<string>();
-    const absenceAllowed = !matched.incompleteDurations && +now >= attendanceCompletionTime(cls) + reportSettlementMs;
+    // Host-only and entirely anonymous reports cannot establish roster absences.
+    const absenceAllowed = matched.possibleSeconds.size > 0 && !matched.incompleteDurations &&
+      +now >= Date.parse(endTime) + reportSettlementMs;
     for (const student of eligible) {
       if (priorLegacyAbsences.has(student)) continue;
       const present = matched.present.has(student);
@@ -405,16 +417,21 @@ export const syncZoomAttendanceForLiveClass = async (id: string, onVerified?: (s
     }));
     const unresolved = learnerReview.length;
     const completed = unresolved === 0;
-    const delay = +now - attendanceCompletionTime(cls) < 60 * 60_000 ? reportSettlementMs : 6 * 60 * 60_000;
+    const age = +now - attendanceCompletionTime(cls);
+    const delay = age < 60 * 60_000 ? reportSettlementMs : age < 24 * 3600_000 ? 6 * 3600_000 : 0;
     const result = await finish(completed ? 'completed' : 'review',
       completed ? undefined : 'student_attendance_requires_review', matched.review, unresolved, delay, learnerReview);
     return completed && result.modifiedCount === 1;
   } catch (error) {
     const reason = error instanceof ZoomApiError ? `zoom_http_${error.status}` :
       error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name) ? 'zoom_timeout' : 'sync_request_failed';
-    const delay = Math.min(6 * 60, 15 * 2 ** ((claimed.zoomAttendanceReconciliationAttempts ?? 1) - 1)) * 60_000;
-    await finish('failed', reason, undefined, undefined, Math.max(delay,
-      error instanceof ZoomApiError ? error.retryAfterMs ?? 0 : 0));
+    const delay = Math.min(6 * 60, 15 * 2 ** ((claimed.zoomAttendanceReportAttempts ?? 1) - 1)) * 60_000;
+    if (reason === 'sync_request_failed') {
+      console.error('[Zoom Attendance] Worker failure', id, error instanceof Error ? error.name : 'UnknownError');
+    }
+    const temporary = !(error instanceof ZoomApiError) || [404, 408, 429].includes(error.status) || error.status >= 500;
+    await finish('failed', reason, undefined, undefined, temporary ? Math.max(delay,
+      error instanceof ZoomApiError ? error.retryAfterMs ?? 0 : 0) : 0);
     return false;
   }
 };
@@ -454,11 +471,12 @@ export const syncPendingZoomAttendance = async () => {
     zoomAttendanceSyncStatus: { $ne: 'completed' },
     $or: [
       { status: 'ended', scheduledAt: { $lte: now }, $or: [{ endedAt: null }, { endedAt: { $lte: now } }] },
-      { status: 'live', $expr: { $lte: [
+      { status: { $in: ['live', 'scheduled'] }, archivedAt: null, scheduledAt: { $lte: now },
+        $or: [{ zoomMeetingId: { $type: 'string' } }, { meetingLink: /zoom\.us\//i }], $expr: { $lte: [
         { $add: [{ $ifNull: ['$startedAt', '$scheduledAt'] }, { $multiply: ['$duration', 60_000] }] }, now,
       ] } },
     ],
-    $and: [availableLease(now), dueForReconciliation(now)],
+    $and: [availableLease(now), dueForAttendance(now)],
   }).sort({ zoomAttendanceManualRetryAt: -1, zoomAttendanceLastAttemptAt: 1, endedAt: 1, _id: 1 })
     .limit(50).select('_id');
   let completed = 0;

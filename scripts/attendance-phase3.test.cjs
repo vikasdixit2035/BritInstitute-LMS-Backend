@@ -240,6 +240,7 @@ test('student schedule includes running classes across current batches and prese
   const response = res();
   await getStudentLiveClasses({ user: { id: studentId } }, response);
   assert.equal(response.statusCode, 200);
+  assert.equal(response.body.liveClasses[0].meetingLink, "");
   assert.deepEqual(response.body.liveClasses.map(cls => [cls._id, cls.status, cls.canJoin]), [
     ['live-first', 'live', true],
     ['live-second', 'live', true],

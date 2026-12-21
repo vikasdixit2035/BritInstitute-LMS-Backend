@@ -15,7 +15,7 @@ export const getZoomAttendanceReview = async (req: AuthRequest, res: Response): 
       return;
     }
     const cls = await LiveClass.findById(req.params.id).select(
-      'zoomMeetingId zoomAttendanceSyncStatus zoomAttendanceFailure zoomAttendanceUnresolvedCount zoomAttendanceLastAttemptAt zoomAttendanceFinalizedAt zoomAttendanceNextAttemptAt zoomAttendancePolicyAttempts +zoomAttendanceReview +zoomAttendanceLearnerReview'
+      'zoomMeetingId zoomAttendanceSyncStatus zoomAttendanceFailure zoomAttendanceUnresolvedCount zoomAttendanceLastAttemptAt zoomAttendanceFinalizedAt zoomAttendanceNextAttemptAt zoomAttendancePolicyAttempts zoomActualDurationSeconds +zoomAttendanceReview +zoomAttendanceLearnerReview'
     ).lean();
     if (!cls) {
       res.status(404).json({ success: false, message: 'Class not found' });

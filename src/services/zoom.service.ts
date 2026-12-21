@@ -13,6 +13,7 @@ interface ZoomMeetingResponse {
   uuid?: string;
   join_url: string;
   start_url: string;
+  settings?: { approval_type?: number };
 }
 
 export interface ZoomRecordingFile {
@@ -782,7 +783,13 @@ export const createZoomMeeting = async ({ topic, startTime, duration, requireReg
     throw new ZoomApiError(message, response.status);
   }
 
-  return (await response.json()) as ZoomMeetingResponse;
+  const meeting = (await response.json()) as ZoomMeetingResponse;
+  if (requireRegistration && meeting.settings?.approval_type !== 0) {
+    // Some Zoom responses omit settings. Confirm the created meeting before storing its registration flag.
+    if (!meeting.uuid) throw new ZoomApiError('Zoom registration cannot be verified', 409);
+    await ensureScheduledZoomRegistration(String(meeting.id), meeting.uuid, startTime);
+  }
+  return meeting;
 };
 
 export const updateZoomMeeting = async (
@@ -1322,4 +1329,45 @@ export const listZoomPastOccurrences = async (meetingId: string, reconcileAttend
   const data = await response.json() as { meetings?: ZoomPastOccurrence[] };
   if (!Array.isArray(data.meetings)) throw new ZoomApiError('Invalid Zoom occurrence response', 502);
   return data.meetings;
+};
+
+// Scheduled duration and the LMS expiry timestamp are not evidence of meeting length.
+export const getZoomPastDetails = async (meetingId: string, uuid: string, expectedStart?: Date) => {
+  const identifier = uuid.includes('/') ? encodeURIComponent(encodeURIComponent(uuid)) : encodeZoomMeetingIdentifier(uuid);
+  const response = await fetchZoomAttendancePage(`https://api.zoom.us/v2/past_meetings/${identifier}`);
+  if (!response.ok) throw new ZoomApiError('Zoom meeting details unavailable', response.status, retryAfterMs(response));
+  const details = await response.json() as { id: number | string; uuid: string; start_time: string; end_time: string; host_id?: string };
+  const end = Date.parse(details.end_time);
+  const seconds = (end - Date.parse(details.start_time)) / 1000;
+  if ((expectedStart && +expectedStart !== Date.parse(details.start_time)) ||
+      details.uuid !== uuid || String(details.id) !== meetingId || !(seconds > 0) || end > Date.now()) {
+    throw new ZoomApiError('Unverified Zoom meeting duration', 409);
+  }
+  return { seconds, hostId: details.host_id?.trim(), startTime: details.start_time, endTime: details.end_time };
+};
+
+// Only upgrade a single, still-waiting meeting owned by this scheduled LMS class.
+export const ensureScheduledZoomRegistration = async (meetingId: string, uuid: string, scheduledAt: Date) => {
+  const url = `https://api.zoom.us/v2/meetings/${encodeZoomMeetingIdentifier(meetingId)}`;
+  const inspect = async () => {
+    const response = await fetchZoomAttendancePage(url);
+    if (!response.ok) throw new ZoomApiError('Unable to verify Zoom registration settings', response.status);
+    const meeting = await response.json() as { id: number; uuid: string; status: string; type: number;
+      start_time: string; settings?: { approval_type?: number } };
+    if (String(meeting.id) !== meetingId || meeting.uuid !== uuid || meeting.type !== 2 ||
+        meeting.status !== 'waiting' || +scheduledAt <= Date.now() ||
+        Math.abs(Date.parse(meeting.start_time) - +scheduledAt) >= 60000 || !Number.isFinite(Date.parse(meeting.start_time))) {
+      throw new ZoomApiError('Cannot safely change this Zoom meeting', 409);
+    }
+    return meeting.settings?.approval_type;
+  };
+  const approval = await inspect();
+  if (approval === 0) return;
+  if (approval !== 2) throw new ZoomApiError('Existing Zoom approval policy requires review', 409);
+  const response = await fetch(url, {
+    method: 'PATCH', signal: AbortSignal.timeout(12000),
+    headers: await getAuthorizedZoomHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ settings: { approval_type: 0, registration_type: 1 } }),
+  });
+  if (!response.ok || await inspect() !== 0) throw new ZoomApiError('Zoom registration was not confirmed', 409);
 };

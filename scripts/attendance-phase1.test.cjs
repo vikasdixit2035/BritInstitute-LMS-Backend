@@ -158,6 +158,8 @@ test('Zoom report follows every page, encodes occurrence UUIDs, and rejects a fa
 
 test('worker records failed reports, does not write an absence, and protects manual presence decisions', async t => {
   const cls = makeClass({ zoomOccurrenceVerifiedAt: new Date(), endedAt: new Date(Date.now() - 3_600_000), zoomAttendanceAttempts: 1 });
+  t.mock.method(zoom, 'getZoomPastDetails', async () => ({ seconds: 3600,
+    startTime: cls.startedAt.toISOString(), endTime: cls.endedAt.toISOString() }));
   let leaseClaimed = false;
   t.mock.method(LiveClass, 'findOneAndUpdate', async (filter, update) => {
     assert.equal(filter.zoomAttendanceSyncStatus.$ne, 'completed');
@@ -207,7 +209,7 @@ test('worker records failed reports, does not write an absence, and protects man
   assert.equal(states[1].zoomAttendanceUnresolvedCount, 1);
   assert.deepEqual(states[1].zoomAttendanceLearnerReview, [{ student: 'missing', possibleSeconds: 0, reason: 'class_time_enrollment_unverified' }]);
 
-  cls.zoomAttendanceReconciliationAttempts = 8;
+  cls.zoomAttendanceReportAttempts = 8;
   leaseClaimed = false;
   zoom.getZoomPastParticipants.mock.mockImplementation(async () => { throw new zoom.ZoomApiError('fixtures', 429); });
   await syncZoomAttendanceForLiveClass(classId);
@@ -365,7 +367,7 @@ test('attendance scheduler skips Zoom sync without API credentials and still exp
   config.zoom = { ...originalZoom, clientSecret: '', webhookSecretToken: '' };
 
   const schedule = t.mock.method(cron, 'schedule', () => {});
-  t.mock.method(LiveClass, 'find', () => ({ select: async () => [makeClass({})] }));
+  t.mock.method(LiveClass, 'find', () => ({ select: async () => [makeClass({})], sort: () => ({ limit: () => ({ exec: async () => [] }) }) }));
   const expire = t.mock.method(liveClasses, 'autoMarkAbsent', async () => {});
   const syncAttendance = t.mock.method(zoomAttendance, 'syncPendingZoomAttendance', async () => ({ checked: 0 }));
   const syncRecordings = t.mock.method(zoomRecordings, 'syncPendingZoomRecordings', async () => ({ checked: 0 }));
@@ -385,16 +387,14 @@ test('attendance scheduler skips Zoom sync without API credentials and still exp
 
 test('ordinary meetings keep registration off when class-only registration is enabled', async t => {
   const { config } = require('../dist/config/env');
-  const original = config.zoom.registrationEnabled;
-  t.after(() => { config.zoom.registrationEnabled = original; });
-  config.zoom.registrationEnabled = true;
+  assert.equal(config.zoom.registrationEnabled, process.env.ZOOM_STUDENT_REGISTRATION === 'true');
   const approvalTypes = [];
   t.mock.method(global, 'fetch', async (url, options) => {
     if (String(url).startsWith('https://zoom.us/oauth/token')) {
       return Response.json({ access_token: 'mock-only', expires_in: 3600 });
     }
     approvalTypes.push(JSON.parse(options.body).settings.approval_type);
-    return Response.json({ id: 123, join_url: 'https://example.test/join' }, { status: 201 });
+    return Response.json({ id: 123, join_url: 'https://example.test/join', settings: { approval_type: approvalTypes.at(-1) } }, { status: 201 });
   });
   const details = { topic: 'Fixture', startTime: date('2025-01-15T13:00:00Z'), duration: 60 };
   await zoom.createZoomMeeting(details);
@@ -404,6 +404,7 @@ test('ordinary meetings keep registration off when class-only registration is en
 
 test('stale live recovery uses the verified past instance, including when the UUID is missing', async t => {
   const { recoverZoomOccurrence } = require('../dist/services/zoomOccurrence.service');
+  t.mock.method(zoom, 'getZoomPastDetails', async () => ({ seconds: 1200 }));
   const cls = makeClass({ status: 'live', zoomMeetingUuid: undefined, endedAt: undefined });
   t.mock.method(zoom, 'listZoomPastOccurrences', async meetingId => {
     assert.equal(meetingId, cls.zoomMeetingId);
@@ -461,4 +462,75 @@ test('production starts without Zoom settings and still requires an HTTPS browse
   }
   config.frontendUrl = process.env.FRONTEND_URL = 'https://lms.example.test';
   assert.doesNotThrow(validateRuntimeConfig);
+});
+
+test('Zoom meeting duration requires a matching ended occurrence and uses elapsed seconds', async t => {
+  const details = { id: 123, uuid: 'instance', start_time: '2026-01-01T00:00:00Z', end_time: '2026-01-01T01:44:15Z' };
+  t.mock.method(global, 'fetch', async url => String(url).startsWith('https://zoom.us/oauth/token')
+    ? Response.json({ access_token: 'mock-only', expires_in: 3600 })
+    : Response.json(details));
+  assert.equal((await zoom.getZoomPastDetails('123', 'instance')).seconds, 6255);
+  await assert.rejects(zoom.getZoomPastDetails('123', 'another'));
+  await assert.rejects(zoom.getZoomPastDetails('456', 'instance'));
+  details.end_time = '';
+  await assert.rejects(zoom.getZoomPastDetails('123', 'instance'));
+});
+
+test('host and authenticated non-roster trainer do not count as learner time, guests still do', () => {
+  const policy = { durationSeconds: 600, percent: 30, hostId: 'host',
+    signedInEmailOwners: new Map([['trainer@example.test', 'staff']]) };
+  const host = { id: 'host', duration: 600 };
+  const trainer = { id: 'signed-in', user_email: 'trainer@example.test', duration: 600 };
+  const run = rows => matchZoomParticipants(rows, new Set(['a']), [], [], new Set(), policy);
+  const staffOnly = run([host, trainer]);
+  assert.equal(staffOnly.unmatchedSeconds, 0);
+  assert.equal(staffOnly.incompleteDurations, true);
+  const anonymous = run([host, trainer, { user_id: 'host', name: 'Trainer', duration: 180 }]);
+  assert.equal(anonymous.unmatchedSeconds, 180);
+  assert.equal(anonymous.present.size, 0);
+});
+
+test('recovery ignores host-only starts but rejects two attended occurrences and contradictory links', async t => {
+  const { recoverZoomOccurrence } = require('../dist/services/zoomOccurrence.service');
+  const cls = makeClass();
+  const start_time = cls.startedAt.toISOString();
+  const list = t.mock.method(zoom, 'listZoomPastOccurrences', async () =>
+    [{ uuid: cls.zoomMeetingUuid, start_time }, { uuid: 'actual', start_time }]);
+  t.mock.method(zoom, 'getZoomPastDetails', async () => ({ seconds: 600, hostId: 'host' }));
+  const guest = { duration: 300, user_id: 'session' };
+  const report = t.mock.method(zoom, 'getZoomPastParticipants', async uuid =>
+    uuid === 'actual' ? [guest] : [{ id: 'host', duration: 60 }]);
+  t.mock.method(LiveClass, 'find', async () => [cls]);
+  t.mock.method(LiveClass, 'exists', async () => null);
+  t.mock.method(LiveClass, 'findOneAndUpdate', async (_, update) => ({ ...cls, ...update.$set }));
+  assert.equal(await recoverZoomOccurrence({ ...cls, meetingLink: 'https://zoom.us/j/999' }, 'lease'), null);
+  assert.equal(list.mock.callCount(), 0);
+  assert.equal((await recoverZoomOccurrence(cls, 'lease')).zoomMeetingUuid, 'actual');
+  report.mock.mockImplementation(async () => [guest]);
+  assert.equal(await recoverZoomOccurrence(cls, 'lease'), null);
+});
+
+test('existing meeting registration is enabled only after checking the waiting meeting and confirming approval', async t => {
+  const scheduled = new Date(Date.now() + 3600000);
+  const meeting = { id: 123, uuid: 'uuid', type: 2, status: 'waiting', start_time: scheduled.toISOString(),
+    settings: { approval_type: 2 } };
+  let patches = 0;
+  t.mock.method(global, 'fetch', async (url, options) => {
+    if (String(url).startsWith('https://zoom.us/oauth/token')) return Response.json({ access_token: 'mock', expires_in: 3600 });
+    if (options.method === 'PATCH') {
+      patches++;
+      meeting.settings = JSON.parse(options.body).settings;
+      return new Response(null, { status: 204 });
+    }
+    return Response.json(meeting);
+  });
+  await assert.rejects(zoom.ensureScheduledZoomRegistration('123', 'other', scheduled));
+  meeting.status = 'started';
+  await assert.rejects(zoom.ensureScheduledZoomRegistration('123', 'uuid', scheduled));
+  assert.equal(patches, 0);
+  meeting.status = 'waiting';
+  await zoom.ensureScheduledZoomRegistration('123', 'uuid', scheduled);
+  await zoom.ensureScheduledZoomRegistration('123', 'uuid', scheduled);
+  assert.equal(patches, 1);
+  assert.equal(meeting.settings.approval_type, 0);
 });

@@ -4,7 +4,8 @@
   "description": "Brit Institute LMS Backend API",
   "main": "dist/app.js",
   "scripts": {
-    "dev": "node scripts/dev.cjs",
+    "dev": "bash .preview/atlas.sh",
+    "dev:local": "node scripts/dev.cjs",
     "dev:inspect": "node scripts/dev.cjs --inspect",
     "build": "tsc",
     "test:recordings": "npm run build && node --test scripts/recording-playback.test.cjs",

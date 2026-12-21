@@ -51,7 +51,39 @@ const collectAttendanceBaseline = async db => {
   return Object.fromEntries(labels.map((label, index) => [label, results[index]]));
 };
 
-module.exports = { collectAttendanceBaseline };
+// Compare raw documents, including audit entries excluded by the Mongoose model.
+const compareAttendanceBackup = async (db, backup) => {
+  const { isDeepStrictEqual } = require('node:util');
+  const current = new Map((await db.collection('attendances').find({}).toArray()).map(row => [String(row._id), row]));
+  // Legacy statuses include trailing whitespace. Keep raw values for the exact change check.
+  const present = row => row?.status?.trim() === 'present';
+  const result = { compared: 0, manual: 0, changedManual: 0, missing: 0, changed: 0, present: 0, lostPresent: 0, added: 0 };
+  const seen = new Set();
+  for (const row of backup) {
+    const id = String(row._id);
+    if (!row._id || !row.liveClass || !row.student || seen.has(id)) throw new Error('Invalid attendance backup');
+    seen.add(id);
+    const manual = row.isManualOverride || row.attendanceSource === 'manual' || row.manuallyMarkedBy || row.manualCorrections?.length;
+    const stored = current.get(id);
+    result.compared++;
+    if (manual) result.manual++;
+    if (!stored) result.missing++;
+    // Plain JSON exports serialize ObjectIds and dates to strings. Extended JSON preserves BSON types.
+    const comparable = stored && typeof row._id === 'string' ? JSON.parse(JSON.stringify(stored)) : stored;
+    if (!isDeepStrictEqual(row, comparable)) {
+      result.changed++;
+      if (manual) result.changedManual++;
+    }
+    if (present(row)) result.present++;
+    if (present(row) && (!present(stored) ||
+        String(row.liveClass) !== String(stored.liveClass) || String(row.student) !== String(stored.student))) result.lostPresent++;
+  }
+  if (!seen.size) throw new Error('Empty attendance backup');
+  result.added = current.size - seen.size + result.missing;
+  return result;
+};
+
+module.exports = { collectAttendanceBaseline, compareAttendanceBackup };
 
 if (require.main === module) {
   (async () => {
@@ -61,7 +93,16 @@ if (require.main === module) {
     }
     try {
       await mongoose.connect(uri, { autoCreate: false, autoIndex: false, serverSelectionTimeoutMS: 10_000 });
-      console.log(JSON.stringify(await collectAttendanceBaseline(mongoose.connection.db), null, 2));
+      const db = mongoose.connection.db;
+      console.log(JSON.stringify(await collectAttendanceBaseline(db), null, 2));
+      if (process.env.ATTENDANCE_BACKUP_JSON) {
+        const data = require('node:fs').readFileSync(process.env.ATTENDANCE_BACKUP_JSON, 'utf8').trim();
+        const { EJSON } = mongoose.mongo.BSON;
+        const backup = data.startsWith('[') ? EJSON.parse(data) : data.split(/\r?\n/).map(line => EJSON.parse(line));
+        const comparison = await compareAttendanceBackup(db, backup);
+        console.log(JSON.stringify(comparison));
+        if (comparison.changed || comparison.added) process.exitCode = 1;
+      }
     } catch {
       throw new Error('Attendance baseline failed. Verify the connection and read-only database permissions.');
     } finally {

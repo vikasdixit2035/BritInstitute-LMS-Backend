@@ -1,16 +1,37 @@
 import { randomUUID } from 'node:crypto';
 
 import { config } from '../config/env';
-import { ILiveClass } from '../models/LiveClass.model';
+import { ILiveClass, LiveClass } from '../models/LiveClass.model';
 import { ZoomRegistration } from '../models/ZoomRegistration.model';
 import { User } from '../models/User.model';
 import { normalizeZoomEmail } from './zoomAttendanceSync.service';
-import { registerZoomMeetingStudent, ZoomApiError } from './zoom.service';
+import { ensureScheduledZoomRegistration, registerZoomMeetingStudent, ZoomApiError } from './zoom.service';
+
+export const prepareScheduledRegistration = async (cls: ILiveClass) => {
+  if (!config.zoom.registrationEnabled || cls.zoomRegistrationEnabled || cls.status !== 'scheduled' ||
+      cls.archivedAt || cls.startedAt || +cls.scheduledAt <= Date.now() || !cls.zoomStartUrl ||
+      !cls.zoomMeetingId || !cls.zoomMeetingUuid) return;
+  if (await LiveClass.exists({ _id: { $ne: cls._id }, zoomMeetingId: cls.zoomMeetingId })) {
+    throw new ZoomApiError('Shared Zoom meeting requires review before registration', 409);
+  }
+  await ensureScheduledZoomRegistration(cls.zoomMeetingId, cls.zoomMeetingUuid, cls.scheduledAt);
+  const saved = await LiveClass.updateOne({
+    _id: cls._id, status: 'scheduled', archivedAt: null, startedAt: null,
+    scheduledAt: cls.scheduledAt, zoomMeetingId: cls.zoomMeetingId, zoomMeetingUuid: cls.zoomMeetingUuid,
+  }, { $set: { zoomRegistrationEnabled: true } });
+  if (!saved.matchedCount) throw new ZoomApiError('Class changed during registration. Reload and retry.', 409);
+  cls.zoomRegistrationEnabled = true;
+};
 
 export const getStudentZoomLink = async (
   cls: ILiveClass, student: { _id: unknown; email?: string; name: string }
 ): Promise<string> => {
-  if (!cls.zoomRegistrationEnabled) return cls.meetingLink;
+  if (!cls.zoomRegistrationEnabled) {
+    if (config.zoom.registrationEnabled && cls.status === 'scheduled' && +cls.scheduledAt > Date.now() && cls.zoomStartUrl) {
+      throw new ZoomApiError('Personal registration is not ready for this class. Please retry shortly.', 409);
+    }
+    return cls.meetingLink;
+  }
   if (!cls.zoomMeetingId) throw new ZoomApiError('Zoom student registration is unavailable for this class', 409);
   const key = { liveClass: cls._id, student: String(student._id), zoomMeetingId: cls.zoomMeetingId };
   const existing = await ZoomRegistration.findOne(key).select('+joinUrl');

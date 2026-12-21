@@ -144,7 +144,7 @@ export const getStudentLiveClasses = async (
       return {
         ...cls,
         status: row.cancelled ? 'cancelled' : cls.status,
-        meetingLink: canJoin ? cls.meetingLink : '',
+        meetingLink: canJoin && !cls.zoomRegistrationEnabled && !(config.zoom.registrationEnabled && zoomStartUrl) ? cls.meetingLink : '',
         canJoin,
         attendance: row.cancelled || row.completed ? row.liveStatus : null,
         attendanceSource: row.record?.attendanceSource ?? null,
@@ -542,6 +542,9 @@ export const autoMarkAbsent = async (
   if (now.getTime() < scheduledStart) {
     return;
   }
+
+  // Zoom classes close through a verified past occurrence or explicit trainer action.
+  if (!explicitlyEnded && (cls.zoomMeetingId || cls.meetingLink?.includes('zoom.us/'))) return;
 
   // Automatic expiry must never close a running class.
   if (!explicitlyEnded && cls.status === 'live') {

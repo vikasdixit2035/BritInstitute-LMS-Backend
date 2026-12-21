@@ -23,7 +23,8 @@ function verifyRole(info, db, username) {
   }
 }
 
-function previewApp() {
+function previewApp(mountReads, mountStudentReads) {
+  const roles = mountStudentReads ? ['superadmin', 'student'] : ['superadmin'];
   const app = express();
   const origin = 'http://localhost:5173';
   app.use(helmet());
@@ -35,7 +36,7 @@ function previewApp() {
   });
   app.use(cors({ origin, methods: ['GET', 'POST'] }));
   app.use(express.json({ limit: '8kb' }));
-  const settings = { success: true, readOnlyPreview: true, inactivityTimeoutMinutes: 30 };
+  const settings = { success: true, readOnlyPreview: true, attendancePreview: Boolean(mountReads), inactivityTimeoutMinutes: 30 };
   app.get('/', (_, res) => res.json({ status: 'ok', mode: 'read-only preview' }));
   app.get('/api/auth/session-config', (_, res) => res.json(settings));
 
@@ -49,12 +50,12 @@ function previewApp() {
     const { username, password } = req.body || {};
     if (typeof username !== 'string' || typeof password !== 'string' || !password) return res.sendStatus(400);
     try {
-      const user = await User.findOne({ username: normalizeUsername(username), role: 'superadmin' }).select('+password');
-      if (!user?.isActive || !await user.comparePassword(password)) {
-        return res.status(401).json({ message: 'Invalid or inactive Super Admin login' });
+      const user = await User.findOne({ username: normalizeUsername(username), role: { $in: roles } }).select('+password');
+      if (!user?.isActive || !roles.includes(user.role) || !await user.comparePassword(password)) {
+        return res.status(401).json({ message: 'Invalid credentials or inactive account' });
       }
       const token = randomBytes(32).toString('hex');
-      session = { token, id: user.id, expires: Date.now() + 1800000 };
+      session = { token, id: user.id, role: user.role, expires: Date.now() + 1800000 };
       res.json({ ...settings, token, user: { id: user.id, name: user.name, username: user.username, role: user.role } });
     } catch { res.sendStatus(503); }
   });
@@ -64,23 +65,40 @@ function previewApp() {
     if (!current || Date.now() >= current.expires ||
         req.headers.authorization !== 'Bearer ' + current.token) return res.sendStatus(401);
     try {
-      const user = await User.findById(current.id).select('name username role isActive');
-      if (session !== current || !user?.isActive || user.role !== 'superadmin') return res.sendStatus(403);
+      const user = await User.findById(current.id).select('name username role isActive enrolledCourse');
+      if (session !== current || !user?.isActive || user.role !== current.role) return res.sendStatus(403);
       req.user = user;
       next();
     } catch { res.sendStatus(503); }
   });
-  app.get('/api/auth/me', (req, res) => res.json({ success: true, user: req.user }));
+  app.get('/api/auth/me', async (req, res) => {
+    try {
+      if (req.user.role === 'student' && req.user.enrolledCourse) {
+        await req.user.populate('enrolledCourse', 'title description');
+      }
+      res.json({ success: true, user: req.user });
+    } catch { res.sendStatus(503); }
+  });
   app.post('/api/auth/heartbeat', (_, res) => res.json(settings));
   app.post('/api/auth/logout', (_, res) => {
     session = undefined;
     res.json({ success: true });
+  });
+  // Student requests terminate here, even for unmatched paths or unsupported methods.
+  const student = express.Router();
+  if (mountStudentReads) mountStudentReads(student);
+  app.use((req, res, next) => {
+    if (req.user.role === 'superadmin') return next();
+    const deny = () => res.status(403).json({ message: 'Unavailable in student preview' });
+    if (req.user.role !== 'student' || req.method !== 'GET') return deny();
+    return student(req, res, err => err ? next(err) : deny());
   });
   app.get('/api/superadmin/stats', getSuperAdminStats);
   app.get('/api/superadmin/teachers', getTeachers);
   app.get('/api/superadmin/engagement', getLearnerEngagement);
   app.get('/api/superadmin/engagement/summary', getEngagementSummary);
   app.get('/api/superadmin/engagement/students/:studentId', getEngagementDetails);
+  if (mountReads) mountReads(app);
   app.use((_, res) => res.status(403).json({ message: 'Unavailable in read-only preview' }));
   app.use((_err, _req, res, _next) => res.sendStatus(400));
   return app;

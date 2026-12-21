@@ -20,6 +20,8 @@ export interface ILiveClass extends Document {
   zoomAttendanceAttempts?: number;
   zoomAttendancePolicyAttempts?: number;
   zoomAttendanceReconciliationAttempts?: number;
+  zoomAttendanceReportAttempts?: number;
+  zoomActualDurationSeconds?: number;
   attendanceThresholdPercent?: number;
   zoomAttendanceLearnerReview?: Array<{ student: string; reason: string; possibleSeconds?: number }>;
   zoomAttendanceFailure?: string;
@@ -29,6 +31,7 @@ export interface ILiveClass extends Document {
   zoomAttendanceUnresolvedCount?: number;
   zoomOccurrenceVerifiedAt?: Date;
   zoomRegistrationEnabled?: boolean;
+  zoomRegistrationAttempts?: number;
   archivedAt?: Date;
   zoomStartUrl?: string;
   scheduledAt: Date;
@@ -87,6 +90,8 @@ const liveClassSchema = new Schema<ILiveClass>(
     zoomAttendanceAttempts: Number,
     zoomAttendancePolicyAttempts: Number,
     zoomAttendanceReconciliationAttempts: Number,
+    zoomAttendanceReportAttempts: Number,
+    zoomActualDurationSeconds: Number,
     attendanceThresholdPercent: Number,
     zoomAttendanceLearnerReview: { type: [{ _id: false, student: String, reason: String, possibleSeconds: Number }], select: false },
     zoomAttendanceFailure: String,
@@ -96,6 +101,7 @@ const liveClassSchema = new Schema<ILiveClass>(
     zoomAttendanceUnresolvedCount: Number,
     zoomOccurrenceVerifiedAt: Date,
     zoomRegistrationEnabled: Boolean,
+    zoomRegistrationAttempts: Number,
     archivedAt: Date,
     zoomStartUrl: {
       type: String,
