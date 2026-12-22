@@ -6,6 +6,8 @@ export const Conversation = model(
   new Schema(
     {
       owner: String,
+      course: String,
+      approvedDocuments: [String],
       batch: String,
       title: String,
       expiresAt: expiry,

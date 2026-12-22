@@ -6,8 +6,13 @@ import { User } from '../models/User.model';
 import { Conversation, Knowledge, Settings, Usage } from '../models/AITutor.model';
 import { configuration, groq, model, modes, prompt, TutorError, resetSeconds } from '../services/aiGroq';
 import { budget, reserve, settle } from '../services/aiQuota';
-import { indexDocument, retrieve, sensitive } from '../services/aiKnowledge';
+import { indexDocument, sensitive } from '../services/aiKnowledge';
 import { sources, importApproved } from '../services/approvedKnowledge';
+
+import { UserSession } from '../models/UserSession.model';
+import { Course } from '../models/Course.model';
+import { config } from '../config/env';
+import { courseLibrary, lesson, safeContent, courseOnly } from '../services/aiCourseGuard';
 
 const router = Router();
 const day = 86400000;
@@ -61,19 +66,49 @@ async function audit(actor: string, action: string, changes: object) {
   );
 }
 router.use(protect);
+router.use(async (req: AuthRequest, res, next) => {
+  const user = req.user!;
+  const timeout = config.inactivityTimeoutMinutes > 0 ? config.inactivityTimeoutMinutes : 30;
+  try {
+    if (
+      !id(user.sessionId) ||
+      !(await UserSession.exists({
+        _id: user.sessionId,
+        user: user.id,
+        role: user.role,
+        status: 'active',
+        lastActiveAt: { $gt: new Date(Date.now() - timeout * 60000) },
+      }))
+    ) {
+      res.status(401).json({ message: 'Session expired. Please sign in again.' });
+      return;
+    }
+    next();
+  } catch {
+    res.status(503).json({ message: 'Unable to verify your session.' });
+  }
+});
 router.use('/admin', superAdminOnly);
-router.get('/admin/sources/:batch', handle(async req => {
-  check(id(req.params.batch));
-  return sources(req.params.batch);
-}));
-router.post('/admin/sources/:batch', handle(async req => {
-  const { source, kind, approved } = req.body;
-  const { batch } = req.params;
-  check(id(batch) && id(source) && approved === true && ['Curriculum','Material','Transcript'].includes(kind));
-  await audit(req.user!.id, 'Approved source import', { batch, source, kind });
-  await importApproved(batch, source, kind);
-  return { ok: true };
-}));
+router.get(
+  '/admin/sources/:batch',
+  handle(async (req) => {
+    check(id(req.params.batch));
+    return sources(req.params.batch);
+  }),
+);
+router.post(
+  '/admin/sources/:batch',
+  handle(async (req) => {
+    const { source, kind, approved } = req.body;
+    const { batch } = req.params;
+    check(
+      id(batch) && id(source) && approved === true && ['Curriculum', 'Material', 'Transcript'].includes(kind),
+    );
+    await audit(req.user!.id, 'Approved source import', { batch, source, kind });
+    await importApproved(batch, source, kind);
+    return { ok: true };
+  }),
+);
 router.get(
   '/admin',
   handle(async () => {
@@ -174,9 +209,7 @@ router.put(
         selected.length <= 10 &&
         selected.every((v) => typeof v === 'string' && Object.keys(modes).includes(v)),
     );
-    check(
-      [batches, learners, blocked].every((a) => Array.isArray(a) && a.length <= 5000 && a.every(id)),
-    );
+    check([batches, learners, blocked].every((a) => Array.isArray(a) && a.length <= 5000 && a.every(id)));
     await audit(req.user!.id, 'Settings', {
       enabled,
       global,
@@ -205,9 +238,7 @@ router.post(
         data.length <= 4000000,
     );
     const scope = batch ? { batch } : { course };
-    check(
-      await Batch.exists({ isActive: true, archivedAt: null, ...(batch ? { _id: batch } : { course }) }),
-    );
+    check(await Batch.exists({ isActive: true, archivedAt: null, ...(batch ? { _id: batch } : { course }) }));
     await audit(req.user!.id, 'Upload', { title, ...scope });
     await indexDocument(scope, title, kind, data);
     return { ok: true };
@@ -220,12 +251,8 @@ router.put(
     check(id(req.params.id) && typeof enabled === 'boolean' && typeof share === 'boolean');
     await audit(req.user!.id, 'Document permissions', { id: req.params.id, enabled, share });
     check(
-      (
-        await Knowledge.updateOne(
-          { _id: req.params.id, status: 'Indexed' },
-          { $set: { enabled, share } },
-        )
-      ).matchedCount,
+      (await Knowledge.updateOne({ _id: req.params.id, status: 'Indexed' }, { $set: { enabled, share } }))
+        .matchedCount,
       404,
     );
     return { ok: true };
@@ -254,7 +281,33 @@ async function access(owner: string) {
         (!s.learners.length && !s.batches.length) ||
         s.batches.includes(String(b._id))),
   );
-  return { s, allowed, enabled: s.enabled && configuration().enabled && allowed.length > 0 };
+  const courses = await Course.find({ _id: { $in: allowed.map((b) => b.course) } })
+    .select('title')
+    .lean();
+  const groups = await Promise.all(
+    allowed
+      .filter((b) => courses.some((c) => c._id.equals(b.course)))
+      .map(async (b) => ({
+        ...b,
+        courseTitle: courses.find((c) => c._id.equals(b.course))!.title,
+        library: await courseLibrary(String(b._id), String(b.course)),
+      })),
+  );
+  return { s, allowed: groups, enabled: s.enabled && configuration().enabled && groups.length > 0 };
+}
+// Legacy chats lack evidence of which approved documents were used. Never
+// expose them automatically after a course reassignment or material revocation.
+function historyScope(groups: Awaited<ReturnType<typeof access>>['allowed']) {
+  return groups.length
+    ? {
+        $or: groups.map((group) => ({
+          batch: String(group._id),
+          course: String(group.course),
+          'approvedDocuments.0': { $exists: true },
+          approvedDocuments: { $not: { $elemMatch: { $nin: group.library.ids } } },
+        })),
+      }
+    : { _id: { $in: [] } };
 }
 router.get(
   '/',
@@ -264,7 +317,7 @@ router.get(
     const b = await budget(owner, s);
     const history = await Conversation.find({
       owner,
-      batch: { $in: allowed.map((v) => String(v._id)) },
+      ...historyScope(allowed),
       expiresAt: { $gt: new Date() },
     })
       .select('title batch updatedAt')
@@ -272,8 +325,8 @@ router.get(
       .lean();
     return {
       enabled,
-      batches: allowed,
-      modes: s.modes,
+      batches: allowed.map(({ library, ...batch }) => ({ ...batch, topics: [...library.topics.keys()] })),
+      modes: s.modes.filter((mode) => Object.keys(modes).includes(mode)),
       remaining: b.pause > b.now || b.tokens >= 190000 ? 0 : b.remaining,
       history,
     };
@@ -285,20 +338,24 @@ async function conversation(owner: string, key: string) {
   const doc = await Conversation.findOne({
     _id: key,
     owner,
-    batch: { $in: allowed.map((v) => String(v._id)) },
+    ...historyScope(allowed),
     expiresAt: { $gt: new Date() },
   });
   check(doc, 404, 'Conversation unavailable.');
   return doc;
 }
+function publicChat(doc: Awaited<ReturnType<typeof conversation>>) {
+  return { _id: doc._id, batch: doc.batch, title: doc.title, turns: doc.turns };
+}
 router.get(
   '/chat/:id',
-  handle(async (req) => conversation(req.user!.id, req.params.id)),
+  handle(async (req) => publicChat(await conversation(req.user!.id, req.params.id))),
 );
 router.delete(
   '/chat/:id',
   handle(async (req) => {
     check(id(req.params.id));
+    await conversation(req.user!.id, req.params.id);
     await Conversation.deleteOne({ _id: req.params.id, owner: req.user!.id });
     return { ok: true };
   }),
@@ -358,32 +415,23 @@ router.post(
     );
     const group = allowed.find((v) => String(v._id) === batch);
     check(group, 403, 'Batch unavailable.');
-    check(enabled && s.modes.includes(mode), 403, 'Tutor or mode disabled.');
+    check(
+      enabled && Object.keys(modes).includes(mode) && s.modes.includes(mode),
+      403,
+      'Tutor or mode disabled.',
+    );
+    const request = lesson(question);
+    const source = request && group.library.topics.get(request.topic);
+    check(request && source, 400, courseOnly);
     const doc = chat
       ? await conversation(learner, chat)
-      : new Conversation({ owner: learner, batch, title: question.trim().slice(0, 80) });
+      : new Conversation({ owner: learner, batch, course: String(group.course), title: request.question });
     check(doc.batch === batch && doc.turns.length < 30, 400, 'Please start a new conversation.');
-    const refs = await retrieve(batch, String(group.course), question);
-    const shared = includeSources ? refs.filter((r) => r.share === true && !privateText(r.text)) : [];
-    const selected: typeof shared = [];
-    for (const r of shared) {
-      const used = selected.reduce((size, v) => size + v.text.length, 0);
-      if (used >= 1400) break;
-      selected.push({ ...r, text: r.text.slice(0, 1400 - used) });
-    }
-    // Only the immediately preceding, ungrounded exchange can be opted in.
     const previous = doc.turns[doc.turns.length - 1];
-    const exchange =
-      includeContext && previous && !previous.sources.length
-        ? [previous.question, previous.answer].join('\n')
-        : '';
-    const context = privateText(exchange) ? '' : exchange.slice(0, 900);
-    const messages = prompt(
-      mode,
-      question,
-      context,
-      selected.map((r, i) => '[' + (i + 1) + '] ' + r.text).join('\n'),
-    );
+    const prior = includeContext && previous && !previous.sources.length && lesson(previous.question || '');
+    const context = prior && prior.topic === request.topic ? prior.question : '';
+    const cite = includeSources && source.share;
+    const messages = prompt(mode, request.question, context, cite ? request.topic : '', request.topic);
     const estimate = Buffer.byteLength(JSON.stringify(messages)) + s.output + 256;
     check(estimate <= 7600, 400, 'Please shorten your question or start a new chat.');
     const controller = new AbortController();
@@ -415,22 +463,44 @@ router.post(
       usage.tokens = tokens;
       usage.hints = result.hints;
       if (result.hints.requests === '0') retry = resetSeconds(result.hints.resetRequests) || 86400;
-      if (result.hints.tokens === '0')
-        retry = Math.max(retry, resetSeconds(result.hints.resetTokens) || 60);
+      if (result.hints.tokens === '0') retry = Math.max(retry, resetSeconds(result.hints.resetTokens) || 60);
       check(!controller.signal.aborted, 408);
-      doc.turns.push({ question, mode, answer: result.answer, sources: selected.map((v) => v.title) });
+      check(
+        safeContent(result.answer) &&
+          !privateText(result.answer) &&
+          result.answer.toLowerCase().includes(request.topic.toLowerCase()),
+        502,
+        'The answer could not be verified for this course. Please try again.',
+      );
+      const current = await access(learner);
+      const enrolled = current.allowed.find(
+        (v) => String(v._id) === batch && String(v.course) === doc.course,
+      );
+      check(
+        current.enabled &&
+          current.s.modes.includes(mode) &&
+          enrolled &&
+          enrolled.library.topics.get(request.topic)?.id === source.id &&
+          doc.approvedDocuments.every((key) => enrolled.library.ids.includes(key)),
+        403,
+        'Course access changed.',
+      );
+      if (!doc.approvedDocuments.includes(source.id)) doc.approvedDocuments.push(source.id);
+      doc.turns.push({
+        question: request.question,
+        mode,
+        answer: result.answer,
+        sources: cite ? [request.topic] : [],
+      });
       doc.expiresAt = new Date(Date.now() + 30 * day);
       await doc.save();
       usage.status = 'Success';
-      return { chat: doc, local: refs.map((r) => ({ title: r.title, text: r.text })) };
+      return { chat: publicChat(doc), local: [{ title: request.topic, text: 'Approved course topic' }] };
     } catch (e) {
       const error =
         e instanceof TutorError
           ? e
-          : new TutorError(
-              controller.signal.aborted ? 408 : 503,
-              'Question interrupted. Please try later.',
-            );
+          : new TutorError(controller.signal.aborted ? 408 : 503, 'Question interrupted. Please try later.');
       usage.status = 'Failed';
       usage.errorCode = error.status;
       retry = Math.max(retry, error.retry);

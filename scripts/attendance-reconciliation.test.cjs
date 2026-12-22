@@ -189,6 +189,15 @@ test('persisted historical recovery, deadline, report repair, unique credit', as
       reportRow(scheduled, 90, 180, { registrant_id: 'personal', name: 'New display name' }),
     ];
   });
+  zoom.getZoomPastDetails.mock.mockImplementationOnce(async () => {
+    throw new zoom.ZoomApiError('Unverified Zoom meeting duration', 409);
+  });
+  await syncPendingZoomAttendance();
+  const waiting = await LiveClass.findById(scheduled._id);
+  assert.ok(waiting.zoomAttendanceNextAttemptAt > new Date());
+  assert.ok(!waiting.zoomAttendanceFinalizedAt);
+  assert.equal(await Attendance.countDocuments({ liveClass: scheduled._id }), 0);
+  await LiveClass.updateOne({ _id: scheduled._id }, { $set: { zoomAttendanceNextAttemptAt: ages(1) } });
   await syncPendingZoomAttendance();
   const recovered = await LiveClass.findById(scheduled._id);
   assert.equal(recovered.status, 'ended');

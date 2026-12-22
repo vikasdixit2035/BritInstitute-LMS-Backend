@@ -29,7 +29,7 @@ export const config = {
     accountId: process.env.ZOOM_ACCOUNT_ID?.trim() || '',
     clientId: process.env.ZOOM_CLIENT_ID?.trim() || '',
     clientSecret: process.env.ZOOM_CLIENT_SECRET?.trim() || '',
-    registrationEnabled: process.env.ZOOM_STUDENT_REGISTRATION === 'true',
+    registrationEnabled: (process.env.ZOOM_STUDENT_REGISTRATION?.trim().toLowerCase() || 'true') === 'true',
     webhookSecretToken: process.env.ZOOM_WEBHOOK_SECRET_TOKEN?.trim() || '',
   },
 };

@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 
+process.env.ZOOM_STUDENT_REGISTRATION = '';
 process.env.ZOOM_ACCOUNT_ID = 'test-account';
 process.env.ZOOM_CLIENT_ID = 'test-client';
 process.env.ZOOM_CLIENT_SECRET = 'test-secret';
@@ -270,7 +271,12 @@ test('Super Admin can confirm a transferred student absent and the manual decisi
 });
 
 test('student-specific registration returns the stored personal link', async t => {
-  const cls = makeClass({ zoomRegistrationEnabled: true, meetingLink: 'https://example.test/shared' });
+  const cls = makeClass({ status: 'scheduled', scheduledAt: new Date(Date.now() + 3600000),
+    startedAt: undefined, endedAt: undefined, zoomRegistrationEnabled: false,
+    zoomStartUrl: 'https://example.test/start', meetingLink: 'https://example.test/shared' });
+  t.mock.method(LiveClass, 'exists', async () => null);
+  t.mock.method(LiveClass, 'updateOne', async () => ({ matchedCount: 1 }));
+  const prepare = t.mock.method(zoom, 'ensureScheduledZoomRegistration', async () => {});
   const student = { _id: studentId, name: 'Ada Example', email: 'ada@example.test' };
   let stored;
   t.mock.method(User, 'countDocuments', async () => 1);
@@ -288,7 +294,9 @@ test('student-specific registration returns the stored personal link', async t =
   }));
   assert.equal(await getStudentZoomLink(cls, student), 'https://example.test/personal');
   assert.equal(await getStudentZoomLink(cls, student), 'https://example.test/personal');
-  assert.equal(await getStudentZoomLink({ ...cls, zoomRegistrationEnabled: false }, student), cls.meetingLink);
+  assert.equal(prepare.mock.callCount(), 1);
+  assert.equal(cls.zoomRegistrationEnabled, true);
+  assert.equal(await getStudentZoomLink({ ...cls, zoomStartUrl: undefined, zoomRegistrationEnabled: false }, student), cls.meetingLink);
   await assert.rejects(getStudentZoomLink({ ...cls, zoomMeetingId: undefined }, student), error => error.status === 409);
   assert.equal(register.mock.callCount(), 1);
 });
@@ -386,8 +394,7 @@ test('attendance scheduler skips Zoom sync without API credentials and still exp
 });
 
 test('ordinary meetings keep registration off when class-only registration is enabled', async t => {
-  const { config } = require('../dist/config/env');
-  assert.equal(config.zoom.registrationEnabled, process.env.ZOOM_STUDENT_REGISTRATION === 'true');
+  assert.equal(require('../dist/config/env').config.zoom.registrationEnabled, true);
   const approvalTypes = [];
   t.mock.method(global, 'fetch', async (url, options) => {
     if (String(url).startsWith('https://zoom.us/oauth/token')) {

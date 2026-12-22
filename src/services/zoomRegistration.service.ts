@@ -26,12 +26,15 @@ export const prepareScheduledRegistration = async (cls: ILiveClass) => {
 export const getStudentZoomLink = async (
   cls: ILiveClass, student: { _id: unknown; email?: string; name: string }
 ): Promise<string> => {
-  if (!cls.zoomRegistrationEnabled) {
-    if (config.zoom.registrationEnabled && cls.status === 'scheduled' && +cls.scheduledAt > Date.now() && cls.zoomStartUrl) {
+  // A student may arrive before the five-minute worker has upgraded an older class.
+  if (!cls.zoomRegistrationEnabled && config.zoom.registrationEnabled && cls.status === 'scheduled' &&
+      +cls.scheduledAt > Date.now() && cls.zoomStartUrl) {
+    await prepareScheduledRegistration(cls);
+    if (!cls.zoomRegistrationEnabled) {
       throw new ZoomApiError('Personal registration is not ready for this class. Please retry shortly.', 409);
     }
-    return cls.meetingLink;
   }
+  if (!cls.zoomRegistrationEnabled) return cls.meetingLink;
   if (!cls.zoomMeetingId) throw new ZoomApiError('Zoom student registration is unavailable for this class', 409);
   const key = { liveClass: cls._id, student: String(student._id), zoomMeetingId: cls.zoomMeetingId };
   const existing = await ZoomRegistration.findOne(key).select('+joinUrl');

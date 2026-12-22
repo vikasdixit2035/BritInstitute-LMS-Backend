@@ -429,7 +429,8 @@ export const syncZoomAttendanceForLiveClass = async (id: string, onVerified?: (s
     if (reason === 'sync_request_failed') {
       console.error('[Zoom Attendance] Worker failure', id, error instanceof Error ? error.name : 'UnknownError');
     }
-    const temporary = !(error instanceof ZoomApiError) || [404, 408, 429].includes(error.status) || error.status >= 500;
+    // Zoom can return incomplete start/end times while the past meeting report settles.
+    const temporary = !(error instanceof ZoomApiError) || [404, 408, 409, 429].includes(error.status) || error.status >= 500;
     await finish('failed', reason, undefined, undefined, temporary ? Math.max(delay,
       error instanceof ZoomApiError ? error.retryAfterMs ?? 0 : 0) : 0);
     return false;
